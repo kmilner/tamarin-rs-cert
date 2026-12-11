@@ -106,6 +106,9 @@ struct SourceCases {
     /// prepared matches of this source that it applied most recently (see
     /// [`refined_source_cases_listed`]).
     refined: std::sync::Mutex<RefinedMemo>,
+    /// Certificate export: the set of the source and the branches dropped
+    /// while it was precomputed (see `cert::SourceCert`).
+    cert: std::sync::OnceLock<Arc<crate::constraint::solver::cert::SourceCert>>,
 }
 
 /// The refined cases of a source's [`REFINED_MEMO_LIMIT`] most recently used
@@ -113,9 +116,18 @@ struct SourceCases {
 #[derive(Default)]
 struct RefinedMemo {
     /// Each match's cases and the tick of its last use.
-    entries: tamarin_utils::FastMap<PreparedSourceMatch, (Vec<RefinedCase>, u64)>,
+    entries: tamarin_utils::FastMap<PreparedSourceMatch, (RefinedCases, u64)>,
     tick: u64,
 }
+
+/// The refined cases of a source under one prepared match and, for the
+/// certificate export, the cases that refinement dropped because they do not
+/// fit the goal (empty unless the session exports). Both are a function of
+/// the match, so the memo keeps them together.
+type RefinedCases = (
+    Vec<RefinedCase>,
+    Arc<[crate::constraint::solver::cert::Pruned]>,
+);
 
 /// A refined case of a source and the free variables of its system, each
 /// once, in the order `HasFrees::for_each_free` first reaches them: the
@@ -214,41 +226,131 @@ impl Source {
                     systems: std::sync::Mutex::new(cases),
                     var_bounds: Default::default(),
                     refined: Default::default(),
+                    cert: Default::default(),
                 }))
                 .is_ok(),
             "source cases already initialised"
         );
+    }
+
+    /// Certificate export: keep `cert` with the source's cases (once they
+    /// are set).
+    pub(crate) fn set_cert(&self, cert: Arc<crate::constraint::solver::cert::SourceCert>) {
+        if let Some(cases) = self.cases.get() {
+            let _ = cases.cert.set(cert);
+        }
+    }
+
+    /// This source with `cert` kept with it ([`set_cert`](Self::set_cert)),
+    /// if there is one.
+    pub(crate) fn with_cert(
+        self,
+        cert: Option<Arc<crate::constraint::solver::cert::SourceCert>>,
+    ) -> Self {
+        if let Some(cert) = cert {
+            self.set_cert(cert);
+        }
+        self
+    }
+
+    /// Certificate export: what the export keeps with the source.
+    pub(crate) fn cert(&self) -> Option<Arc<crate::constraint::solver::cert::SourceCert>> {
+        self.cases.get()?.cert.get().cloned()
+    }
+
+    /// Certificate export: the source's number in the session's table (see
+    /// `cert::CertSession::source_id`).  A source whose precomputation the
+    /// export did not see has no dropped branches, and its set is that of
+    /// its cases.
+    fn cert_id(&self, session: &crate::constraint::solver::cert::CertSession) -> Option<usize> {
+        let cases = self.cases.get()?;
+        let cert = cases.cert.get_or_init(|| {
+            let refined = cases
+                .systems
+                .lock()
+                .unwrap()
+                .first()
+                .is_some_and(|(_, sys)| {
+                    sys.source_kind == Some(crate::constraint::system::SourceKind::RefinedSources)
+                });
+            crate::constraint::solver::cert::SourceCert::initial(
+                refined,
+                &crate::constraint::solver::cert::CertSink::default(),
+            )
+        });
+        Some(session.source_id(cert, &self.goal, || {
+            cases
+                .systems
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, sys)| {
+                    (
+                        sys.cert_log()
+                            .map(|log| log.events().clone())
+                            .unwrap_or_default(),
+                        session.snapshots().then(|| {
+                            crate::constraint::solver::cert::system_snapshot(sys).to_string()
+                        }),
+                    )
+                })
+                .collect()
+        }))
     }
 }
 
 /// HS `initialSource` (Sources.hs): solve the goal once in a system holding
 /// only the safety restrictions (CloseRule.hs), keeping every resulting case
 /// as it is. Saturation simplifies them and drops the contradictory ones.
+///
+/// With certificate export, also what the export keeps with the source: its
+/// cases keep the log of their derivation, and the branches it drops are
+/// recorded with it.
 pub(crate) fn initial_source_cases(
     goal: &crate::constraint::constraints::Goal,
     ctx: &crate::constraint::solver::context::ProofContext,
-) -> Result<Vec<SourceCase>, crate::prove::ProveError> {
+) -> Result<
+    (
+        Vec<SourceCase>,
+        Option<Arc<crate::constraint::solver::cert::SourceCert>>,
+    ),
+    crate::prove::ProveError,
+> {
     use crate::constraint::constraints::Goal;
     use crate::constraint::solver::reduction::{GoalCases, Reduction};
 
+    let sink = ctx
+        .cert
+        .as_ref()
+        .map(|_| crate::constraint::solver::cert::CertSink::new());
+    let cert = |sink: Option<Arc<crate::constraint::solver::cert::CertSink>>| {
+        sink.map(|sink| crate::constraint::solver::cert::SourceCert::initial(false, &sink))
+    };
     let mut sys = System::empty();
     sys.source_kind = Some(crate::constraint::system::SourceKind::RawSources);
     sys.insert_lemmas(ctx.safety_restrictions.iter().cloned());
     if !matches!(goal, Goal::Action(..) | Goal::Premise(..)) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), cert(sink)));
+    }
+    if let Some(sink) = &sink {
+        // Certificate export: a source keeps the log of its derivation.
+        sys.set_cert_log(Some(crate::constraint::solver::cert::CertLog::new(Some(
+            sink.clone(),
+        ))));
     }
     let mut red = Reduction::new(ctx, sys);
     red.insert_goal(goal.clone());
     let outcome = crate::constraint::solver::goals::solve_goal(&mut red, goal)?;
     // `polish ((name, se), _) = ([name], se)`.
-    Ok(match outcome {
+    let cases = match outcome {
         GoalCases::LinearNamed(name) => vec![(vec![name], red.sys)],
         GoalCases::Cases(branches) => branches
             .into_iter()
             .map(|branch| (vec![branch.name], branch.sys))
             .collect(),
         GoalCases::Contradictory => Vec::new(),
-    })
+    };
+    Ok((cases, cert(sink)))
 }
 
 /// Build the ordered protocol-fact and intruder-knowledge (KU) goal patterns.
@@ -431,6 +533,7 @@ pub(crate) fn refine_with_source_asms(
         return Ok(sources
             .into_iter()
             .map(|mut src| {
+                let cert = src.cert();
                 let cases = src
                     .cases_take()
                     .into_iter()
@@ -440,7 +543,7 @@ pub(crate) fn refine_with_source_asms(
                         (name, sys)
                     })
                     .collect();
-                Source::eager(src.goal, cases)
+                Source::eager(src.goal, cases).with_cert(cert.map(|c| c.in_set(true)))
             })
             .collect());
     }
@@ -449,6 +552,7 @@ pub(crate) fn refine_with_source_asms(
     // and discards those that contradict the assumptions.
     let mut intermediate: Vec<Source> = Vec::new();
     for mut src in sources {
+        let cert = src.cert();
         let mut new_cases: Vec<SourceCase> = Vec::new();
         for (name, mut sys) in src.cases_take() {
             for a in assumptions {
@@ -459,7 +563,8 @@ pub(crate) fn refine_with_source_asms(
             new_cases.push((name, sys));
         }
         // An empty case list closes a matching goal. Keep its source entry.
-        intermediate.push(Source::eager(src.goal, new_cases));
+        intermediate
+            .push(Source::eager(src.goal, new_cases).with_cert(cert.map(|c| c.in_set(true))));
     }
 
     // HS uses the same `paramSaturationLimit` as the raw saturation.
@@ -471,6 +576,7 @@ pub(crate) fn refine_with_source_asms(
     // from the assumptions.
     let mut out: Vec<Source> = Vec::new();
     for mut src in saturated {
+        let cert = src.cert();
         let mut new_cases: Vec<SourceCase> = Vec::new();
         for (name, mut sys) in src.cases_take().into_iter() {
             sys.clear_formula_stores();
@@ -480,7 +586,7 @@ pub(crate) fn refine_with_source_asms(
             new_cases.push((name, sys));
         }
         // Empty case lists remain matching sources that close the goal.
-        out.push(Source::eager(src.goal, new_cases));
+        out.push(Source::eager(src.goal, new_cases).with_cert(cert));
     }
     Ok(out)
 }
@@ -512,6 +618,12 @@ fn refine_one_source(
             stable_vars.insert(*v);
         });
     }
+    // Certificate export: the branches this pass drops are recorded with the
+    // source it computes.
+    let cert = src.cert();
+    let sink = cert
+        .as_ref()
+        .map(|_| crate::constraint::solver::cert::CertSink::new());
     let all_cases = src.cases_take();
     let seed = source_fresh_seed(&src, &all_cases);
     const LARGE_SOURCE: usize = 8;
@@ -521,7 +633,10 @@ fn refine_one_source(
     // surviving system equals its input after substitution restriction.
     let mut still_distinct =
         previously_deduplicated && needs_dedup && all_cases.len() >= LARGE_SOURCE;
-    for (name_list, sys) in all_cases {
+    for (name_list, mut sys) in all_cases {
+        if let (Some(sink), Some(log)) = (&sink, sys.cert_log_mut()) {
+            log.set_sink(Some(sink.clone()));
+        }
         let original = still_distinct.then(|| sys.clone());
         let (branches, took_step) = solve_all_safe_goals(ctx, sys, ths_snapshot, name_list, seed)?;
         changed |= took_step;
@@ -538,6 +653,13 @@ fn refine_one_source(
     }
     // `removeRedundantCases` runs once over all refined branches. Larger
     // sources compute the comparison keys on several workers.
+    // Certificate export: a branch removed as redundant is recorded with the
+    // source, naming the case (of the source this pass computes) it equals.
+    let stable = stable_vars.clone();
+    let mut on_redundant = note_redundant_source(&stable, RedundantAt::PassEnd);
+    let on_drop: OnRedundant<'_, SourceCase> = cert
+        .is_some()
+        .then_some(&mut on_redundant as &mut dyn FnMut(SourceCase, Option<(usize, &SourceCase)>));
     let deduped = if still_distinct
         || !needs_dedup
         || deferred_filtered.len() < 2
@@ -548,11 +670,13 @@ fn refine_one_source(
         let keyed = tamarin_utils::parallel::map_independent(deferred_filtered, move |case| {
             (norm_sys_for_compare(&case.1, &stable_vars), case)
         })?;
-        deduplicate_normalized_cases(keyed)
+        deduplicate_normalized_cases(keyed, on_drop)
     } else {
-        remove_redundant_cases_by_normalising(&stable_vars, |c| &c.1, deferred_filtered)
+        remove_redundant_cases_by_normalising(&stable_vars, |c| &c.1, deferred_filtered, on_drop)
     };
-    Ok((Source::eager(src.goal, deduped), changed))
+    let out =
+        Source::eager(src.goal, deduped).with_cert(cert.zip(sink).map(|(c, s)| c.next_pass(&s)));
+    Ok((out, changed))
 }
 
 /// HS `saturateSources` (Sources.hs): refine every source against the
@@ -729,7 +853,15 @@ fn solve_all_safe_goals(
             }
         };
         let mut red = Reduction::new_inheriting(ctx, sys, fresh_counter);
-        if first_contradiction(red.ctx, &red.sys)?.is_some() {
+        if let Some(contradiction) = first_contradiction(red.ctx, &red.sys)? {
+            if red.sys.cert_on() {
+                let fields = crate::constraint::solver::cert::contradiction_fields(
+                    red.ctx,
+                    &red.sys,
+                    Some(&contradiction),
+                )?;
+                red.sys.cert_prune_with("system", || fields);
+            }
             // Haskell mzero — drop branch (don't push to finished).
             continue;
         }
@@ -1041,13 +1173,85 @@ fn apply_source(
     prepared: &PreparedSourceMatch,
     live_goal: &crate::constraint::constraints::Goal,
 ) -> Result<Vec<SourceBranch>, crate::prove::ProveError> {
-    let refined = refined_source_cases_listed(red.ctx, source, prepared)?;
+    let (refined, unfit) = refined_source_cases_listed(red.ctx, source, prepared)?;
+    // Certificate export: the source is applied (even if no case fits), and
+    // the cases that do not fit the goal are recorded apart from the
+    // branches of the proof step, at every application (the memo computes
+    // them once).
+    let record = red.sys.cert_on();
+    if let Some(other) = red.sys.cert_log().and_then(|log| log.other_sink()) {
+        if let Some(id) = red.ctx.cert.as_deref().and_then(|c| source.cert_id(c)) {
+            other.note_source(id);
+        }
+        other.extend_shared(&unfit);
+    }
     let keep_vars: Vec<_> = prepared.stable_vars.iter().copied().collect();
+    // Certificate export: the variables of the system before the
+    // application, to list those each instantiated case adds.
+    let live_vars = if record {
+        use tamarin_term::lterm::HasFrees;
+        let mut vars = std::collections::BTreeSet::new();
+        red.sys.for_each_free(&mut |v| {
+            vars.insert(*v);
+        });
+        vars
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut out = Vec::new();
-    for refined_case in refined {
+    for (refined_idx, refined_case) in refined.into_iter().enumerate() {
         let (name, case) = refined_case.case;
         let mut r = red.fork();
-        let case = some_inst_listed(case, &refined_case.frees, &keep_vars, &mut r.fresh);
+        let (case, inst) = some_inst_listed(case, &refined_case.frees, &keep_vars, &mut r.fresh);
+        if record {
+            // The case's log is in the source's table entry; the event has
+            // the events of the application, which continue it.
+            let ev = match case.cert_log().and_then(|log| log.app_events()) {
+                Some((app, events)) => {
+                    let mut inst: Vec<_> = inst.iter().collect();
+                    inst.sort();
+                    // every variable of the instantiated case that the
+                    // system does not have yet (an image of `inst` can be
+                    // its own variable and still be new)
+                    let mut new = std::collections::BTreeSet::new();
+                    {
+                        use tamarin_term::lterm::HasFrees;
+                        case.for_each_free(&mut |v| {
+                            if !live_vars.contains(v) {
+                                new.insert(*v);
+                            }
+                        });
+                    }
+                    serde_json::json!({
+                        "ev": "source",
+                        "srcId": crate::constraint::solver::cert::source_ref(app.src),
+                        "caseId": app.case,
+                        "refinedIdx": refined_idx,
+                        "goal": crate::constraint::solver::cert::goal(live_goal),
+                        "srcGoal": crate::constraint::solver::cert::goal(&source.goal),
+                        "inst": crate::constraint::solver::cert::var_pairs(
+                            inst.iter().map(|(a, b)| (a, b))
+                        ),
+                        "app": events,
+                        "new": new
+                            .iter()
+                            .map(crate::constraint::solver::cert::var)
+                            .collect::<Vec<_>>(),
+                        "names": [case_name_list_to_string(&name)],
+                    })
+                }
+                None => serde_json::json!({
+                    "ev": "unsupported",
+                    "what": "a source without a derivation log",
+                }),
+            };
+            r.sys.cert_emit(|| ev);
+            // the case's disjunctions, as the live system gets them
+            if let (Some(case_log), Some(log)) = (case.cert_log(), r.sys.cert_log_mut()) {
+                let inst: Vec<_> = inst.iter().collect();
+                log.stage_import(case_log, &inst);
+            }
+        }
         for branch in conjoin_source_case(r, live_goal, &case)? {
             out.push((name.clone(), branch));
         }
@@ -1063,6 +1267,7 @@ fn refined_source_cases(
     prepared: &PreparedSourceMatch,
 ) -> Result<Vec<SourceCase>, crate::prove::ProveError> {
     Ok(refined_source_cases_listed(ctx, source, prepared)?
+        .0
         .into_iter()
         .map(|refined| refined.case)
         .collect())
@@ -1087,9 +1292,9 @@ fn refined_source_cases_listed(
     ctx: &crate::constraint::solver::context::ProofContext,
     source: &Source,
     prepared: &PreparedSourceMatch,
-) -> Result<Vec<RefinedCase>, crate::prove::ProveError> {
+) -> Result<RefinedCases, crate::prove::ProveError> {
     let Some(cases) = source.cases.get() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Arc::from(Vec::new())));
     };
     {
         let mut memo = cases.refined.lock().unwrap();
@@ -1101,10 +1306,20 @@ fn refined_source_cases_listed(
         }
     }
     let input = cases.systems.lock().unwrap().clone();
-    let refined: Vec<RefinedCase> = refine_source_cases(ctx, input, prepared)?
+    let cert = ctx.cert.as_deref().and_then(|session| {
+        Some(crate::constraint::solver::cert::RefineCert {
+            unfit: crate::constraint::solver::cert::CertSink::new(),
+            src: source.cert_id(session)?,
+        })
+    });
+    let cases_refined: Vec<RefinedCase> = refine_source_cases(ctx, input, prepared, cert.as_ref())?
         .into_iter()
         .map(RefinedCase::new)
         .collect();
+    let refined: RefinedCases = (
+        cases_refined,
+        Arc::from(cert.map(|c| c.unfit.drain()).unwrap_or_default()),
+    );
     let mut memo = cases.refined.lock().unwrap();
     if !memo.entries.contains_key(prepared) {
         if memo.entries.len() >= REFINED_MEMO_LIMIT {
@@ -1130,22 +1345,31 @@ fn refine_source_cases(
     ctx: &crate::constraint::solver::context::ProofContext,
     cases: Vec<SourceCase>,
     prepared: &PreparedSourceMatch,
+    cert: Option<&crate::constraint::solver::cert::RefineCert>,
 ) -> Result<Vec<SourceCase>, crate::prove::ProveError> {
     let mut refined = Vec::new();
-    for (name, case_sys) in cases {
+    for (case, (name, case_sys)) in cases.into_iter().enumerate() {
         refined.extend(
-            refine_source_case(ctx, prepared, case_sys)?
+            refine_source_case(ctx, prepared, case_sys, cert.map(|c| (c, case)))?
                 .into_iter()
                 .map(|case| (name.clone(), case)),
         );
     }
     let msig = ctx.algebra.maude_sig();
+    // Certificate export: a refined case removed as redundant is recorded
+    // with the cases that do not fit, naming the refined case it equals
+    // (`refinedIdx` of the `source` events of this application).
+    let mut on_redundant = note_redundant_source(&prepared.stable_vars, RedundantAt::RefineEnd);
+    let on_drop: OnRedundant<'_, SourceCase> = cert
+        .is_some()
+        .then_some(&mut on_redundant as &mut dyn FnMut(SourceCase, Option<(usize, &SourceCase)>));
     Ok(remove_redundant_cases(
         msig.enable_bp,
         msig.enable_mset,
         &prepared.stable_vars,
         |(_, case): &(Vec<String>, System)| case,
         refined,
+        on_drop,
     ))
 }
 
@@ -1186,13 +1410,25 @@ fn restrict_eq_store_to_stable_vars(
     sys: &mut System,
     stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
 ) {
-    let kept: Vec<(tamarin_term::lterm::LVar, tamarin_term::lterm::LNTerm)> = sys
+    let (kept, dropped): (Vec<_>, Vec<_>) = sys
         .eq_store()
         .subst
         .to_list()
         .into_iter()
-        .filter(|(v, _)| stable_vars.contains(v))
-        .collect();
+        .partition(|(v, _)| stable_vars.contains(v));
+    // Certificate export: the variables of the dropped bindings leave the
+    // system here (the substitution has been applied, so they occur nowhere
+    // else), and the solver may later draw one of them again as new.
+    if !dropped.is_empty() {
+        sys.cert_emit(|| {
+            let mut vars: Vec<_> = dropped.iter().map(|(v, _)| *v).collect();
+            vars.sort();
+            serde_json::json!({
+                "ev": "restrict",
+                "dropped": vars.iter().map(crate::constraint::solver::cert::var).collect::<Vec<_>>(),
+            })
+        });
+    }
     sys.invalidate_max_var_idx_cache();
     // Dropped bindings no longer reserve their variables.
     sys.subst_applied = None;
@@ -1214,13 +1450,28 @@ fn restrict_eq_store_to_stable_vars(
 /// A globally-unique shift is what keeps two `applySource` calls against the
 /// same live system at the same step from landing on identical indices and
 /// creating spurious cycles in the joined system.
-fn rename_system_by(sys: System, shift_amount: i128) -> System {
+///
+/// With `map`, the renaming is recorded there (each free variable with its
+/// image, sorted).
+fn rename_system_by(
+    sys: System,
+    shift_amount: i128,
+    mut map: Option<&mut Vec<(tamarin_term::lterm::LVar, tamarin_term::lterm::LVar)>>,
+) -> System {
     use tamarin_term::lterm::HasFrees;
-    sys.map_free_monotone(&mut |v: tamarin_term::lterm::LVar| {
+    let out = sys.map_free_monotone(&mut |v: tamarin_term::lterm::LVar| {
         let mut w = v;
         w.idx = shift_index(v.idx, shift_amount);
+        if let Some(map) = map.as_deref_mut() {
+            map.push((v, w));
+        }
         w
-    })
+    });
+    if let Some(map) = map {
+        map.sort();
+        map.dedup();
+    }
+    out
 }
 
 /// `evalBindT (someInst sysTh0) keepVarBindings` (Sources.hs): the
@@ -1257,7 +1508,7 @@ fn some_inst_listed(
     frees: &[tamarin_term::lterm::LVar],
     keep: &[tamarin_term::lterm::LVar],
     fresh: &mut FastFreshState,
-) -> System {
+) -> (System, Bindings) {
     use tamarin_term::lterm::HasFrees;
     let mut bindings = Bindings::new();
     for v in keep {
@@ -1266,7 +1517,8 @@ fn some_inst_listed(
     for v in frees {
         bindings.import(v, fresh);
     }
-    sys.map_free(&mut |v| bindings.get(&v).unwrap_or(v))
+    let sys = sys.map_free(&mut |v| bindings.get(&v).unwrap_or(v));
+    (sys, bindings)
 }
 
 /// Cheap half of Haskell's `maybeMatcher`.  In particular, reject action
@@ -1491,6 +1743,7 @@ fn refine_source_case(
     ctx: &crate::constraint::solver::context::ProofContext,
     prepared: &PreparedSourceMatch,
     case_sys: System,
+    cert: Option<(&crate::constraint::solver::cert::RefineCert, usize)>,
 ) -> Result<Vec<System>, crate::prove::ProveError> {
     use crate::constraint::solver::reduction::{Reduction, SplitStrategy};
     let PreparedSourceMatch {
@@ -1501,7 +1754,30 @@ fn refine_source_case(
         refine_seed,
         match_pairs,
     } = prepared;
-    let mut renamed_case = rename_system_by(case_sys, *rename_shift);
+    // Certificate export: the application starts here, with the stored
+    // case: the source's renaming away from the goal ends the case's own
+    // log, and from here on a dropped case is one that does not fit the
+    // goal.
+    let cert_base = case_sys.cert_log().map(|log| log.events().len());
+    // the variables that the store's substitution eliminated (its domain)
+    let cert_eliminated: Option<std::collections::BTreeSet<tamarin_term::lterm::LVar>> = case_sys
+        .cert_on()
+        .then(|| case_sys.eq_store().subst.dom().copied().collect());
+    let mut cert_map = cert_eliminated.as_ref().map(|_| Vec::new());
+    let mut renamed_case = rename_system_by(case_sys, *rename_shift, cert_map.as_mut());
+    if let (Some(eliminated), Some(map)) = (cert_eliminated, cert_map) {
+        if let Some(log) = renamed_case.cert_log_mut() {
+            log.set_sink(cert.map(|(c, _)| c.unfit.clone()));
+            if let (Some((c, case)), Some(base)) = (cert, cert_base) {
+                log.set_app(c.src, case, base);
+            }
+        }
+        renamed_case.cert_emit(|| {
+            crate::constraint::solver::cert::rename_event(&map, |v| eliminated.contains(v))
+        });
+        // the store under the new names, after the renaming
+        renamed_case.cert_sync_disj();
+    }
 
     // `matchToGoal` (Sources.hs) rewires edges and premise/chain goals,
     // combining goal status when the rewritten keys coincide.
@@ -1548,6 +1824,7 @@ fn refine_source_case(
         let mut refined = Reduction::new_inheriting(ctx, arm.sys, arm.counter);
         refined.subst_system()?;
         if refined.sys.eq_store().is_false() {
+            refined.sys.cert_prune("eqStore");
             continue;
         }
         restrict_eq_store_to_stable_vars(&mut refined.sys, stable_vars);
@@ -1568,7 +1845,10 @@ fn conjoin_source_case(
 
     r.mark_goal_as_solved(live_goal);
     Ok(match r.conjoin_system(case)? {
-        SystemOutcome::Contradictory => Vec::new(),
+        SystemOutcome::Contradictory => {
+            r.sys.cert_prune("eqStore");
+            Vec::new()
+        }
         SystemOutcome::Linear => vec![r.into_branch()],
         SystemOutcome::Cases(arms) => arms
             .into_iter()
@@ -2075,14 +2355,131 @@ where
     merge_all(cmp, sequences(cmp, xs))
 }
 
+/// A case that [`remove_redundant_cases`] drops, with the place among the
+/// cases it keeps of one that the dropped case equals, and that case
+/// (`None` if the comparison finds none, which a total order rules out).
+pub(crate) type OnRedundant<'a, T> = Option<&'a mut dyn FnMut(T, Option<(usize, &T)>)>;
+
+/// Fixes the signature of a closure for [`OnRedundant`] (for every lifetime
+/// of the kept case).
+pub(crate) fn redundant_callback<T, F>(f: F) -> F
+where
+    F: FnMut(T, Option<(usize, &T)>),
+{
+    f
+}
+
+/// Certificate export: the renaming under which the system `dropped` that
+/// [`remove_redundant_cases`] removes equals the system `kept`, as the
+/// solver's normalisation gives it (`compute_rename_map` of each, the
+/// variables with one image paired), without the variables it keeps.
+pub(crate) fn redundant_renaming(
+    dropped: &System,
+    kept: &System,
+    stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
+) -> serde_json::Value {
+    let of_kept: std::collections::HashMap<_, _> = compute_rename_map(kept, stable_vars)
+        .iter()
+        .map(|(z, image)| (image, z))
+        .collect();
+    let mut pairs: Vec<_> = compute_rename_map(dropped, stable_vars)
+        .iter()
+        .filter_map(|(x, image)| of_kept.get(&image).map(|z| (x, *z)))
+        .filter(|(x, z)| x != z)
+        .collect();
+    pairs.sort();
+    crate::constraint::solver::cert::var_pairs(pairs.iter().map(|(x, z)| (x, z)))
+}
+
+/// Certificate export: record the case `sys` that `remove_redundant_cases`
+/// removes, naming the kept case by `keep` and the renaming.
+pub(crate) fn note_redundant(
+    sys: System,
+    keep: serde_json::Value,
+    kept: Option<&System>,
+    stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
+    compared: RedundantAt,
+) {
+    if !sys.cert_on() {
+        return;
+    }
+    let renaming = kept.map(|k| redundant_renaming(&sys, k, stable_vars));
+    prune_redundant(
+        sys,
+        keep,
+        renaming.unwrap_or(serde_json::Value::Null),
+        compared,
+    );
+}
+
+/// Certificate export: where the two systems of a `redundant` entry are
+/// compared, the end of the dropped branch's log (`compared` of the entry).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RedundantAt {
+    /// The end of a proof step (after its `rename`).
+    StepEnd,
+    /// The end of a pass of a source's precomputation (all safe goals of
+    /// the case solved).
+    PassEnd,
+    /// The end of the refinement of a source case applied to a goal.
+    RefineEnd,
+}
+
+impl RedundantAt {
+    fn name(self) -> &'static str {
+        match self {
+            RedundantAt::StepEnd => "stepEnd",
+            RedundantAt::PassEnd => "passEnd",
+            RedundantAt::RefineEnd => "refineEnd",
+        }
+    }
+}
+
+/// Certificate export: the case `sys` removed as redundant, pruned with the
+/// kept case it equals (`keep`) and the renaming between them.
+pub(crate) fn prune_redundant(
+    mut sys: System,
+    keep: serde_json::Value,
+    renaming: serde_json::Value,
+    compared: RedundantAt,
+) {
+    sys.cert_prune_with("redundant", || {
+        vec![
+            ("keep", keep),
+            ("renaming", renaming),
+            ("compared", compared.name().into()),
+        ]
+    });
+}
+
+/// [`note_redundant`] for the cases of a source: the kept case is named by
+/// its place among the cases kept.
+fn note_redundant_source(
+    stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
+    compared: RedundantAt,
+) -> impl FnMut(SourceCase, Option<(usize, &SourceCase)>) + '_ {
+    move |(_, sys), same| {
+        note_redundant(
+            sys,
+            serde_json::json!(same.map(|(p, _)| p)),
+            same.map(|(_, (_, k))| k),
+            stable_vars,
+            compared,
+        )
+    }
+}
+
 /// For bilinear pairings or multisets, deduplicate cases by their normalized
 /// systems using `sortednub_by`, then restore the survivors' input order.
+/// Every case it drops goes to `on_drop` (certificate export: a case removed
+/// as redundant is recorded).
 pub(crate) fn remove_redundant_cases<T, F>(
     enable_bp: bool,
     enable_mset: bool,
     stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
     get_sys: F,
     cases: Vec<T>,
+    on_drop: OnRedundant<'_, T>,
 ) -> Vec<T>
 where
     F: Fn(&T) -> &crate::constraint::system::System,
@@ -2097,7 +2494,7 @@ where
     if cases.len() < 2 || no_case_is_redundant(&cases, &get_sys, stable_vars) {
         return cases;
     }
-    remove_redundant_cases_by_normalising(stable_vars, get_sys, cases)
+    remove_redundant_cases_by_normalising(stable_vars, get_sys, cases, on_drop)
 }
 
 /// The deduplication of [`remove_redundant_cases`] without its shortcuts:
@@ -2107,6 +2504,7 @@ pub(super) fn remove_redundant_cases_by_normalising<T, F>(
     stable_vars: &std::collections::BTreeSet<tamarin_term::lterm::LVar>,
     get_sys: F,
     cases: Vec<T>,
+    on_drop: OnRedundant<'_, T>,
 ) -> Vec<T>
 where
     F: Fn(&T) -> &crate::constraint::system::System,
@@ -2115,6 +2513,7 @@ where
         cases
             .into_iter()
             .map(|case| (norm_sys_for_compare(get_sys(&case), stable_vars), case)),
+        on_drop,
     )
 }
 
@@ -2170,7 +2569,7 @@ fn check_case_fingerprints(
         }
     }
     let n = normalised.len();
-    let survivors = deduplicate_normalized_cases(normalised.into_iter().zip(0..n));
+    let survivors = deduplicate_normalized_cases(normalised.into_iter().zip(0..n), None);
     if distinct {
         assert_eq!(
             survivors,
@@ -2180,16 +2579,38 @@ fn check_case_fingerprints(
     }
 }
 
-fn deduplicate_normalized_cases<T>(cases: impl IntoIterator<Item = (System, T)>) -> Vec<T> {
-    let decorated = cases.into_iter().enumerate().collect();
-    // sortednubBy (\(_,(_,x)) (_,(_,y)) -> compareSystemsUpToNewVars x y)
-    let mut deduped = sortednub_by(
-        &|(_, (a, _)), (_, (b, _))| compare_systems_up_to_new_vars(a, b),
-        decorated,
+/// `sortednubBy (\(_,(_,x)) (_,(_,y)) -> compareSystemsUpToNewVars x y)`
+/// over the normalised cases, then `sortOn fst`: the survivors in input
+/// order.  Every case it drops goes to `on_drop`, with the place among the
+/// survivors of one it equals.
+fn deduplicate_normalized_cases<T>(
+    cases: impl IntoIterator<Item = (System, T)>,
+    on_drop: OnRedundant<'_, T>,
+) -> Vec<T> {
+    let (normalised, items): (Vec<System>, Vec<T>) = cases.into_iter().unzip();
+    let mut kept = sortednub_by(
+        &|a: &usize, b: &usize| compare_systems_up_to_new_vars(&normalised[*a], &normalised[*b]),
+        (0..normalised.len()).collect(),
     );
-    // sortOn fst : restore original-index order.
-    deduped.sort_by_key(|a| a.0);
-    deduped.into_iter().map(|(_, (_, c))| c).collect()
+    kept.sort_unstable();
+    let mut out = Vec::with_capacity(kept.len());
+    let mut dropped = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if kept.binary_search(&i).is_ok() {
+            out.push(item);
+        } else if on_drop.is_some() {
+            let same = kept.iter().position(|&k| {
+                compare_systems_up_to_new_vars(&normalised[i], &normalised[k]).is_eq()
+            });
+            dropped.push((item, same));
+        }
+    }
+    if let Some(on_drop) = on_drop {
+        for (item, same) in dropped {
+            on_drop(item, same.map(|p| (p, &out[p])));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

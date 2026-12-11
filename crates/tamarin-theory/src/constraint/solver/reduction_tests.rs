@@ -1734,3 +1734,95 @@ fn rewrite_distinct_less_atoms_is_the_full_less_pass() {
         "{rewritten} {dropped} {untouched}"
     );
 }
+
+/// Certificate export: `k` of an `eqs` event that splits names the unifier
+/// of its arm, also when the store holds the disjunction in another order
+/// than `perform_split` makes the arms (the order of `ordered_substs`).
+#[test]
+fn cert_arm_unifiers_follow_the_order_of_the_arms() {
+    use crate::tools::equation_store::{EqDisj, EquationStore, SplitId};
+    use tamarin_term::lterm::{LSort, LVar};
+    let subst = |image: u64| {
+        tamarin_term::subst_vfresh::SubstVFresh::from_list([(
+            LVar::new("x", LSort::Msg, 0),
+            tamarin_term::term::Term::Lit(tamarin_term::vterm::Lit::Var(LVar::new(
+                "y",
+                LSort::Msg,
+                image,
+            ))),
+        )])
+    };
+    // stored as the unifiers came, not in the order of the arms
+    let full = vec![subst(5), subst(3)];
+    let mut store = EquationStore::empty();
+    store.conj.push(EqDisj {
+        split_id: SplitId(0),
+        substs: full.clone().into(),
+    });
+    store.next_split = SplitId(1);
+    let arms = store.perform_split(SplitId(0)).expect("split exists");
+    let k = cert_arm_unifiers(&store, SplitId(0), &full);
+    assert_eq!(
+        k,
+        vec![Some(1), Some(0)],
+        "the arms are not in the stored order"
+    );
+    for (arm, k) in arms.iter().zip(&k) {
+        assert_eq!(arm.conj[0].substs[0], full[k.expect("an index")]);
+    }
+}
+
+/// The chain filters name what drops a candidate (certificate: dropped
+/// candidates): `illegalCoerce` by the shape of the message, only into a
+/// `coerce` premise; `forbiddenEdge` by its clause, here the same
+/// destructor with its last application.
+#[test]
+fn chain_filters_name_their_ground() {
+    use crate::fact::{kd_fact, ku_fact};
+    use crate::rule::{IntrRuleAC, IntrRuleACInfo};
+    use tamarin_term::function_symbols::{pair_sym, FunSym};
+    use tamarin_term::lterm::{LSort, LVar};
+    use tamarin_term::term::Term;
+    use tamarin_term::vterm::Lit;
+    let x = Term::Lit(Lit::Var(LVar::new("x", LSort::Msg, 0)));
+    let y = Term::Lit(Lit::Var(LVar::new("y", LSort::Msg, 0)));
+    let pair = Term::App(FunSym::NoEq(pair_sym()), vec![x.clone(), y.clone()].into());
+    let coerce = intr_rule_to_rule_ac_inst(IntrRuleAC::new(
+        IntrRuleACInfo::Coerce,
+        vec![kd_fact(x.clone())],
+        vec![ku_fact(x.clone())],
+        vec![ku_fact(x.clone())],
+    ));
+    assert_eq!(
+        illegal_coerce_shape(&coerce, &kd_fact(pair.clone())),
+        Some("pair")
+    );
+    assert_eq!(illegal_coerce_shape(&coerce, &kd_fact(x.clone())), None);
+    let destr = |remaining| {
+        intr_rule_to_rule_ac_inst(IntrRuleAC::new(
+            IntrRuleACInfo::DestrRule {
+                name: b"fst".to_vec(),
+                remaining_applications: remaining,
+                rhs_is_proper_subterm: true,
+                rhs_is_constant: false,
+                funs: vec![FunSym::NoEq(pair_sym())],
+            },
+            vec![kd_fact(pair.clone())],
+            vec![kd_fact(x.clone())],
+            vec![],
+        ))
+    };
+    // not a coerce premise
+    assert_eq!(
+        illegal_coerce_shape(&destr(1), &kd_fact(pair.clone())),
+        None
+    );
+    assert_eq!(
+        forbidden_edge_clause(&destr(1), &destr(1)),
+        Some("lastApplication")
+    );
+    assert_eq!(forbidden_edge_clause(&destr(2), &destr(1)), None);
+    let w = cert_forbidden_edge("lastApplication", &destr(1), &destr(1));
+    assert_eq!(w["remaining"], 1);
+    assert_eq!(w["c"], w["p"]);
+}

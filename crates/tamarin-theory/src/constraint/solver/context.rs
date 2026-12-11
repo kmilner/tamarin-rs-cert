@@ -197,6 +197,8 @@ pub struct ProofContext {
     pub maude_pool: Option<std::sync::Arc<MaudePool>>,
     /// Which expanded proof nodes retain their constraint systems.
     pub(crate) sys_retention: crate::constraint::solver::search::SysRetention,
+    /// Certificate export: set when the session exports proof certificates.
+    pub(crate) cert: Option<std::sync::Arc<crate::constraint::solver::cert::CertSession>>,
     /// Emit Haskell-compatible source-saturation progress messages.
     pub(crate) show_saturation_steps: bool,
     /// Whether the solver should attempt induction at the start of a
@@ -254,6 +256,7 @@ pub struct ProofContextOptions {
     pub intruder_rules: Option<IntrRuleCache>,
     pub parameters: crate::constraint::solver::sources::IntegerParameters,
     pub sys_retention: crate::constraint::solver::search::SysRetention,
+    pub cert: Option<std::sync::Arc<crate::constraint::solver::cert::CertSession>>,
     pub show_saturation_steps: bool,
     /// The caller already annotated loop breakers while closing the theory.
     /// Standalone contexts leave this false; their unprepared rules get
@@ -535,7 +538,11 @@ impl ProofContext {
                 .collect(),
         );
         for src in self.full_sources.iter() {
-            src.set_cases(super::sources::initial_source_cases(&src.goal, self)?);
+            let (cases, cert) = super::sources::initial_source_cases(&src.goal, self)?;
+            src.set_cases(cases);
+            if let Some(cert) = cert {
+                src.set_cert(cert);
+            }
         }
         let saturated = super::sources::saturate_sources_with_simp(
             self.full_sources.to_vec(),
@@ -826,6 +833,7 @@ impl ProofContext {
             intruder_rules: intr_override,
             mut parameters,
             mut sys_retention,
+            cert,
             show_saturation_steps,
             loop_breakers_prepared,
         } = options;
@@ -920,6 +928,7 @@ impl ProofContext {
             algebra,
             maude_pool,
             sys_retention,
+            cert,
             show_saturation_steps,
             use_induction: UseInduction::AvoidInduction,
             is_exists_trace: false,

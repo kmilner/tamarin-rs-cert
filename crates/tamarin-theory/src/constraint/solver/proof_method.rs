@@ -139,20 +139,66 @@ fn distinguish_case_names(cases: Vec<(String, System)>) -> Vec<(String, System)>
 /// false (the Disj `mzero`s), `cleanup` the rest, `removeRedundantCases ctxt
 /// [] snd`, then name them with [`distinguish_case_names`].
 fn process(ctx: &ProofContext, cases: Vec<(String, System)>) -> Vec<(String, System)> {
-    let cleaned = cases
+    let cleaned: Vec<(String, System)> = cases
         .into_iter()
-        .filter(|(_, s)| !s.eq_store().is_false())
+        .filter_map(|(name, mut s)| {
+            // Certificate export: a dead case is recorded as a pruned
+            // branch, as it is before the step's renaming.
+            if s.eq_store().is_false() {
+                s.cert_prune("eqStore");
+                None
+            } else {
+                Some((name, s))
+            }
+        })
         .map(|(name, s)| (name, s.cleanup()))
         .collect();
     let msig = ctx.algebra.maude_sig();
+    // Certificate export: a case removed as redundant is recorded once the
+    // case it equals has its name.
+    let stable = std::collections::BTreeSet::new();
+    let mut redundant: Vec<(System, Option<usize>, serde_json::Value)> = Vec::new();
+    let mut note = crate::constraint::solver::sources::redundant_callback(
+        |(_, s): (String, System), same: Option<(usize, &(String, System))>| {
+            let renaming = match same {
+                Some((_, (_, kept))) => {
+                    crate::constraint::solver::sources::redundant_renaming(&s, kept, &stable)
+                }
+                None => serde_json::Value::Null,
+            };
+            redundant.push((s, same.map(|(p, _)| p), renaming));
+        },
+    );
+    let record = cases_record(&cleaned);
     let deduped = crate::constraint::solver::sources::remove_redundant_cases(
         msig.enable_bp,
         msig.enable_mset,
         &std::collections::BTreeSet::new(),
         |case: &(String, System)| &case.1,
         cleaned,
+        record.then_some(
+            &mut note as &mut dyn FnMut((String, System), Option<(usize, &(String, System))>),
+        ),
     );
-    distinguish_case_names(deduped)
+    let named = distinguish_case_names(deduped);
+    for (s, same, renaming) in redundant {
+        let keep = same
+            .and_then(|k| named.get(k))
+            .map(|(name, _)| name.clone());
+        crate::constraint::solver::sources::prune_redundant(
+            s,
+            serde_json::json!(keep),
+            renaming,
+            crate::constraint::solver::sources::RedundantAt::StepEnd,
+        );
+    }
+    named
+}
+
+/// Whether the cases of a step record what becomes of them (certificate
+/// export).
+fn cases_record(cases: &[(String, System)]) -> bool {
+    cases.iter().any(|(_, s)| s.cert_on())
 }
 
 /// HS `execProofMethod` (ProofMethod.hs). Cases come back in production

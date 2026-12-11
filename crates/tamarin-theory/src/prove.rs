@@ -589,6 +589,9 @@ pub struct ProverSessionOptions {
     pub ndc_cache: Option<IntrRuleCache>,
     pub parameters: crate::constraint::solver::sources::IntegerParameters,
     pub sys_retention: crate::constraint::solver::search::SysRetention,
+    /// Certificate export (`--cert-dir`): when set, the precomputed sources
+    /// keep the log of their derivation (see `constraint::solver::cert`).
+    pub cert: Option<std::sync::Arc<crate::constraint::solver::cert::CertSession>>,
     /// Primary theory closes trace source-saturation progress; auxiliary
     /// deduction and derivation checks use `ProofContextOptions::default()`.
     pub show_saturation_steps: bool,
@@ -603,6 +606,7 @@ impl Default for ProverSessionOptions {
             ndc_cache: None,
             parameters: crate::constraint::solver::sources::IntegerParameters::default(),
             sys_retention: crate::constraint::solver::search::SysRetention::DropAll,
+            cert: None,
             show_saturation_steps: true,
         }
     }
@@ -801,6 +805,11 @@ impl ProverSession {
     /// [`Self::context_for_lemma`].
     pub fn template_context(&self) -> &ProofContext {
         &self.template_ctx
+    }
+
+    /// The certificate-export state of the session, when it exports.
+    pub fn cert_session(&self) -> Option<&crate::constraint::solver::cert::CertSession> {
+        self.template_ctx.cert.as_deref()
     }
 
     /// Prove selected lemmas and replay stored proofs for the rest. A selected
@@ -1032,6 +1041,7 @@ impl ProverSession {
             ndc_cache,
             parameters,
             sys_retention,
+            cert,
             show_saturation_steps,
         } = options;
         validate_cli_heuristic(&cli_heuristic, &theory.tactic)
@@ -1075,6 +1085,7 @@ impl ProverSession {
                 intruder_rules: ndc_cache,
                 parameters,
                 sys_retention,
+                cert,
                 show_saturation_steps,
                 loop_breakers_prepared: true,
             },
@@ -1278,6 +1289,24 @@ fn prove_lemma_in_session_mode(
     }
     let result = run_proof_search_at_depth(&ctx, sys, proof_bound, 0);
     publish_proof(&ctx, result)
+}
+
+/// The certificate's proof tree for a complete proof of a lemma (see
+/// `constraint::solver::cert::export_proof`).
+pub fn export_certificate_tree_in_session(
+    session: &ProverSession,
+    lemma_name: &str,
+    proof: &ProofNode,
+) -> Result<
+    crate::constraint::solver::cert::ExportedProof,
+    crate::constraint::solver::cert::ExportError,
+> {
+    let (ctx, sys) = lemma_context_and_system(
+        session,
+        session.lemma_and_prepared(lemma_name)?,
+        &session.template_ctx.algebra,
+    )?;
+    crate::constraint::solver::cert::export_proof(&ctx, sys, proof)
 }
 
 /// Replay an interactive proof skeleton against a freshly constructed lemma

@@ -420,7 +420,7 @@ fn rename_system_by_shifts_every_field_including_neg_subterms() {
         .into_iter()
         .map(|v| LVar::new(v.name, v.sort, v.idx + 1000))
         .collect();
-    let out = rename_system_by(sys, 1000);
+    let out = rename_system_by(sys, 1000, None);
     assert_eq!(frees_list(&out), expected);
 
     assert_eq!(
@@ -453,7 +453,7 @@ fn shift_keeps_ac_arg_order() {
     let product = tamarin_term::term::f_app_ac(AcSym::Mult, vec![low, high]);
     let sys = system_with_a_variable_per_field(product);
 
-    let out = rename_system_by(sys.clone(), 1000);
+    let out = rename_system_by(sys.clone(), 1000, None);
     let args = match &out.nodes[0].1.premises[0].terms()[0] {
         Term::App(_, args) => args.to_vec(),
         _ => unreachable!("the fixture stores an AC application"),
@@ -577,7 +577,7 @@ fn some_inst_listed_equals_some_inst_system() {
                 let mut want_fresh = FastFreshState::seeded(seed);
                 let want = some_inst_system(sys.clone(), &keep, &mut want_fresh);
                 let mut got_fresh = FastFreshState::seeded(seed);
-                let got = some_inst_listed(sys.clone(), &refined.frees, &keep, &mut got_fresh);
+                let (got, _) = some_inst_listed(sys.clone(), &refined.frees, &keep, &mut got_fresh);
                 assert_eq!(got, want);
                 assert_eq!(frees_list(&got), frees_list(&want));
                 assert_eq!(got_fresh.next_index(), want_fresh.next_index());
@@ -866,7 +866,7 @@ fn refined_source_cases_memo_equals_a_fresh_refinement() {
         let prepared = prepare_source_match(&ctx, &source, live)
             .unwrap()
             .expect("the variable pattern matches every pair");
-        let fresh = refine_source_cases(&ctx, source.cases_or_empty(), &prepared).unwrap();
+        let fresh = refine_source_cases(&ctx, source.cases_or_empty(), &prepared, None).unwrap();
         assert!(!fresh.is_empty());
         for _ in 0..2 {
             assert_eq!(
@@ -913,7 +913,7 @@ fn refined_source_cases_memo_evicts_the_least_recently_used_match() {
     let keys: Vec<_> = (0..REFINED_MEMO_LIMIT as u64 + 1).map(prepared).collect();
     let fresh: Vec<_> = keys
         .iter()
-        .map(|key| refine_source_cases(&ctx, source.cases_or_empty(), key).unwrap())
+        .map(|key| refine_source_cases(&ctx, source.cases_or_empty(), key, None).unwrap())
         .collect();
     let memo = || source.cases.get().unwrap().refined.lock().unwrap();
     for (key, expected) in keys.iter().zip(&fresh).take(REFINED_MEMO_LIMIT) {

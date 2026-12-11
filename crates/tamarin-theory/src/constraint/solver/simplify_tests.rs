@@ -740,12 +740,14 @@ fn merge_candidates_finishes_each_group_before_starting_the_next() {
     let calls = Cell::new(0);
     let outcome = merge_candidates(
         &mut red,
+        "ku",
         vec![
             (0, 10, node(0)),
             (0, 11, node(1)),
             (1, 20, node(2)),
             (1, 21, node(3)),
         ],
+        None,
         |red, eqs| {
             let call = calls.get();
             calls.set(call + 1);
@@ -1945,6 +1947,7 @@ fn seminaive_guard_walk_agrees_with_full_enumeration() {
             slots,
             path: Vec::new(),
             attempts: 0,
+            cert: None,
         }
         .run()
         .unwrap();
@@ -2145,7 +2148,8 @@ fn edge_uniqueness_eqs_matches_the_map_grouping() {
             .collect();
         let refs: Vec<&Edge> = edges.iter().collect();
         let expected = reference(&refs, &linear_concs);
-        let got = edge_uniqueness_eqs(&refs, |c| linear_concs.contains(c));
+        let (eqs, clash) = edge_uniqueness_eqs(&refs, |c| linear_concs.contains(c));
+        let got = clash.is_empty().then_some(eqs);
         let render = |eqs: &Option<Vec<Equal<NodeId>>>| {
             eqs.as_ref()
                 .map(|eqs| eqs.iter().map(|e| (e.lhs, e.rhs)).collect::<Vec<_>>())

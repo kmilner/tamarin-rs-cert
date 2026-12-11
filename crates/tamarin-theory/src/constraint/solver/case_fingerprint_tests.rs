@@ -323,7 +323,7 @@ fn fast_path_matches_the_full_path() {
             cases.push((i, sys));
         }
         let full: Vec<usize> =
-            remove_redundant_cases_by_normalising(&stable, |c| &c.1, cases.clone())
+            remove_redundant_cases_by_normalising(&stable, |c| &c.1, cases.clone(), None)
                 .into_iter()
                 .map(|c| c.0)
                 .collect();
@@ -333,6 +333,7 @@ fn fast_path_matches_the_full_path() {
             &stable,
             |c: &(usize, System)| &c.1,
             cases.clone(),
+            None,
         )
         .into_iter()
         .map(|c| c.0)
@@ -402,4 +403,108 @@ fn colours_separate_differently_wired_systems() {
         system_fp(&wired(&x), &stable),
         system_fp(&wired(&y), &stable)
     );
+}
+
+/// Certificate export: the deduplication that hands the cases it drops to
+/// a callback keeps the cases the plain one keeps, and names for each
+/// dropped case a kept one that it equals, with the renaming between them.
+#[test]
+fn noting_the_redundant_cases_keeps_the_same_cases() {
+    let mut g = Gen(0x5eed_0f_ca5e5);
+    let stable = stable();
+    let mut dropped_seen = 0;
+    for _ in 0..500 {
+        let mut cases: Vec<(usize, System)> = Vec::new();
+        for i in 0..2 + g.below(4) {
+            let sys = if !cases.is_empty() && g.below(3) == 0 {
+                let base = &cases[g.below(cases.len())].1;
+                let monotone = g.coin();
+                renamed_copy(&mut g, base, monotone)
+            } else {
+                system(&mut g)
+            };
+            cases.push((i, sys));
+        }
+        let plain: Vec<usize> =
+            remove_redundant_cases_by_normalising(&stable, |c| &c.1, cases.clone(), None)
+                .into_iter()
+                .map(|c| c.0)
+                .collect();
+        let mut dropped: Vec<(usize, usize, serde_json::Value)> = Vec::new();
+        let mut note = crate::constraint::solver::sources::redundant_callback(
+            |(i, sys): (usize, System), same: Option<(usize, &(usize, System))>| {
+                let (p, (_, kept)) = same.expect("a dropped case equals a kept one");
+                let renaming =
+                    crate::constraint::solver::sources::redundant_renaming(&sys, kept, &stable);
+                dropped.push((i, p, renaming));
+            },
+        );
+        let noted: Vec<usize> = crate::constraint::solver::sources::remove_redundant_cases(
+            true,
+            false,
+            &stable,
+            |c: &(usize, System)| &c.1,
+            cases.clone(),
+            Some(&mut note as &mut dyn FnMut((usize, System), Option<(usize, &(usize, System))>)),
+        )
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+        assert_eq!(noted, plain);
+        assert_eq!(noted.len() + dropped.len(), cases.len());
+        for (i, p, renaming) in dropped {
+            dropped_seen += 1;
+            let kept = &cases[noted[p]].1;
+            let mine = &cases[i].1;
+            // the renaming maps the dropped system onto the kept one
+            let map: std::collections::HashMap<String, serde_json::Value> = renaming
+                .as_array()
+                .expect("pairs")
+                .iter()
+                .map(|pair| (pair[0].to_string(), pair[1].clone()))
+                .collect();
+            let renamed = mine.clone().map_free(&mut |v| match map
+                .get(&crate::constraint::solver::cert::var(&v).to_string())
+            {
+                Some(w) => tamarin_term::lterm::LVar::new(
+                    w["n"].as_str().expect("name"),
+                    v.sort,
+                    w["i"].as_u64().expect("index"),
+                ),
+                None => v,
+            });
+            // Equal as systems up to the order of the nodes and edges and of
+            // the arguments of AC symbols (the fixture's terms are not
+            // normalised; a renaming there and back sorts them): with every
+            // variable stable the normalisation only sorts.
+            let canon = |s: &System| {
+                let mut t = s
+                    .clone()
+                    .map_free(&mut |mut v: LVar| {
+                        v.idx += 1000;
+                        v
+                    })
+                    .map_free(&mut |mut v: LVar| {
+                        v.idx -= 1000;
+                        v
+                    });
+                Arc::make_mut(&mut t.content_mut().nodes)
+                    .sort_by_cached_key(|(id, rule)| (*id, format!("{rule:?}")));
+                t
+            };
+            let mut all = std::collections::BTreeSet::new();
+            renamed.for_each_free(&mut |x: &LVar| {
+                all.insert(*x);
+            });
+            kept.for_each_free(&mut |x: &LVar| {
+                all.insert(*x);
+            });
+            assert!(compare_systems_up_to_new_vars(
+                &norm_sys_for_compare(&canon(&renamed), &all),
+                &norm_sys_for_compare(&canon(kept), &all)
+            )
+            .is_eq());
+        }
+    }
+    assert!(dropped_seen > 50, "the test drops cases");
 }

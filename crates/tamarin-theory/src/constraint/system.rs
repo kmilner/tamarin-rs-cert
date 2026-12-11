@@ -629,6 +629,11 @@ pub struct System {
     /// draw reuses.  Cloned verbatim (a clone has the same content) and
     /// excluded from `PartialEq` like the cache Cells.
     pub(crate) subst_applied: Option<Arc<crate::tools::equation_store::LNSubst>>,
+    /// The certificate-export event log (see `solver::cert`): `None` unless
+    /// the session exports proof certificates.  Not part of the system's
+    /// content: it takes no part in equality or the stamps, and is carried
+    /// by clones.
+    cert: Option<Box<crate::constraint::solver::cert::CertLog>>,
 }
 
 // Manual `Clone` — copies the cache value (NOT invalidates).  System
@@ -651,6 +656,7 @@ impl Clone for System {
             subst_applied_marker,
             implied_record,
             subst_applied,
+            cert,
         } = self;
         Self {
             content: content.clone(),
@@ -670,6 +676,8 @@ impl Clone for System {
             subst_applied_marker: Cell::new(subst_applied_marker.get()),
             implied_record: implied_record.clone(),
             subst_applied: subst_applied.clone(),
+            // The export log follows the branch: a clone continues its parent's log.
+            cert: cert.clone(),
         }
     }
 }
@@ -700,11 +708,69 @@ impl PartialEq for System {
             subst_applied_marker: _,
             implied_record: _,
             subst_applied: _,
+            // DELIBERATELY excluded from equality: the export log records how
+            // the system was derived, not what it is.
+            cert: _,
         } = self;
         *source_kind == other.source_kind
             && *side == other.side
             && *content == other.content
             && *next_goal_nr == other.next_goal_nr
+    }
+}
+
+/// The certificate-export event log (see `solver::cert`).
+impl System {
+    /// Whether an export is recording on this system.
+    #[inline]
+    pub fn cert_on(&self) -> bool {
+        self.cert.is_some()
+    }
+
+    /// Whether the export records the simplification of the equation store
+    /// in this system's log (see `CertLog::store_detail`).
+    pub fn cert_store_detail(&self) -> bool {
+        self.cert.as_ref().is_some_and(|log| log.store_detail())
+    }
+
+    /// Record an event; the event is only built when an export is recording.
+    #[inline]
+    pub fn cert_emit(&mut self, ev: impl FnOnce() -> serde_json::Value) {
+        if let Some(log) = self.cert.as_mut() {
+            log.push(ev());
+        }
+    }
+
+    /// Record this branch as dropped by the solver (once per branch).
+    #[inline]
+    pub fn cert_prune(&mut self, why: &str) {
+        if let Some(log) = self.cert.as_mut() {
+            log.prune(why);
+        }
+    }
+
+    /// [`cert_prune`](Self::cert_prune) with further fields of the entry,
+    /// built only when an export is recording.
+    pub fn cert_prune_with(
+        &mut self,
+        why: &str,
+        extra: impl FnOnce() -> Vec<(&'static str, serde_json::Value)>,
+    ) {
+        if let Some(log) = self.cert.as_mut() {
+            log.prune_with(why, extra());
+        }
+    }
+
+    pub fn cert_log(&self) -> Option<&crate::constraint::solver::cert::CertLog> {
+        self.cert.as_deref()
+    }
+
+    pub fn cert_log_mut(&mut self) -> Option<&mut crate::constraint::solver::cert::CertLog> {
+        self.cert.as_deref_mut()
+    }
+
+    pub fn set_cert_log(&mut self, log: Option<crate::constraint::solver::cert::CertLog>) {
+        self.cert = log.map(Box::new);
     }
 }
 
@@ -924,6 +990,19 @@ impl System {
         self.content.eq_store = es;
         self.bump_subst_stamp();
         self.max_var_idx_cache.set(None);
+        self.cert_sync_disj();
+    }
+
+    /// Certificate export: record the pending disjunctions of the equation
+    /// store if they changed since they were last recorded.
+    pub fn cert_sync_disj(&mut self) {
+        if !self.cert_store_detail() || self.content.eq_store.is_false() {
+            return;
+        }
+        let conj = crate::constraint::solver::cert::disjunctions(&self.content.eq_store);
+        if let Some(log) = self.cert.as_mut() {
+            log.sync_disj(conj);
+        }
     }
 
     /// Read the equation store without exposing a writable field.
@@ -1713,6 +1792,18 @@ impl System {
         self.put_less(l, pos);
     }
 
+    /// Whether inserting `l` changes the less atoms: a new pair, or a new
+    /// reason on a stored one (the certificate records only those
+    /// insertions).  `idx` is the probe index of
+    /// [`add_less_indexed`](Self::add_less_indexed), if the caller has one.
+    pub(crate) fn less_insert_changes(&self, l: &LessAtom, idx: Option<&LessIndex>) -> bool {
+        let pos = match idx {
+            Some(idx) => idx.get(&LessKey(l.smaller, l.larger)).copied(),
+            None => self.less_atoms.iter().position(|x| x == l),
+        };
+        pos.is_none_or(|p| self.less_atoms[p].reason != l.reason)
+    }
+
     /// Store `l` at `pos`, the index of the atom equal to it, or append it.
     /// Returns `true` iff it was appended.
     fn put_less(&mut self, l: LessAtom, pos: Option<usize>) -> bool {
@@ -1936,8 +2027,9 @@ impl HasFrees for GoalStatus {
 /// The epilogue owns the derived state the rewritten fields invalidate: both
 /// max-var-idx caches (the map may LOWER a maximum) and every stamp, since a
 /// whole-system rewrite can inherit no verified-no-op verdict.  The equation
-/// store is rebuilt through `take_eq_store` / `set_eq_store`, the sanctioned
-/// write path for that field.
+/// store is taken with `take_eq_store` and put back directly, without the
+/// certificate snapshot of `set_eq_store` (the epilogue drops the caches
+/// and stamps that `set_eq_store` would).
 impl HasFrees for System {
     fn for_each_free(&self, f: &mut dyn FnMut(&LVar)) {
         self.for_each_free_with_node_boundary(f, |f, v| f(v), |_| {});
@@ -1964,7 +2056,9 @@ impl HasFrees for System {
         let subterm_store = Arc::unwrap_or_clone(std::mem::take(&mut self.content.subterm_store));
         self.content.subterm_store = Arc::new(subterm_store.map_free_with(&mut *f, monotone));
         let eq_store = Arc::unwrap_or_clone(self.take_eq_store());
-        self.set_eq_store(Arc::new(eq_store.map_free_with(&mut *f, monotone)));
+        // Certificate export: no snapshot of the renamed store here; the
+        // caller records the renaming, and the next snapshot follows it.
+        self.content.eq_store = Arc::new(eq_store.map_free_with(&mut *f, monotone));
         self.content.formulas =
             std::mem::take(&mut self.content.formulas).map_free_with(&mut *f, monotone);
         self.content.solved_formulas =

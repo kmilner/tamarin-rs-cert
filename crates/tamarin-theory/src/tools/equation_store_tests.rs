@@ -67,7 +67,13 @@ fn singleton_and_factor_simplification_propagate_transport_failure() {
     ]);
     let mut healthy = store.clone();
     assert!(healthy
-        .foreach_disj(&maude, &mut Default::default(), simp_singleton)
+        .foreach_disj(
+            &maude,
+            &mut Default::default(),
+            "singleton",
+            simp_singleton,
+            None
+        )
         .unwrap());
     let maude = tamarin_term::algebra_session::AlgebraSession::start(
         &path,
@@ -76,9 +82,13 @@ fn singleton_and_factor_simplification_propagate_transport_failure() {
     .unwrap();
     maude.kill_subprocess();
     assert!(matches!(
-        store
-            .clone()
-            .foreach_disj(&maude, &mut Default::default(), simp_singleton),
+        store.clone().foreach_disj(
+            &maude,
+            &mut Default::default(),
+            "singleton",
+            simp_singleton,
+            None
+        ),
         Err(AddEqsError::Maude(_))
     ));
 }
@@ -247,7 +257,7 @@ fn simp_empty_disj_makes_store_false() {
     let mut store = EquationStore::empty();
     // Add an empty disjunction.
     let _ = store.add_disj(vec![]);
-    let changed = store.simp_empty_disj();
+    let changed = store.simp_empty_disj(None);
     assert!(changed);
     assert!(store.is_false());
 }
@@ -320,7 +330,13 @@ fn simp_abstract_name_factors_common_constant() {
     let id = store.add_disj(vec![s1, s2]);
     assert_eq!(store.split_size(id), Some(2), "both cases must survive");
     assert!(store
-        .foreach_disj(&maude, &mut Default::default(), simp_abstract_name)
+        .foreach_disj(
+            &maude,
+            &mut Default::default(),
+            "abstractName",
+            simp_abstract_name,
+            None
+        )
         .unwrap());
     // Free subst should now contain x → foo.
     let dom: Vec<&LVar> = store.subst.dom().collect();
@@ -349,7 +365,7 @@ fn add_eqs_xor_produces_disjunction() {
     );
     let mut store = EquationStore::empty();
     let split = store
-        .add_eqs(&h, &[tamarin_term::rewriting::Equal { lhs, rhs }])
+        .add_eqs(&h, &[tamarin_term::rewriting::Equal { lhs, rhs }], None)
         .expect("add_eqs xor");
     // AC unification has many unifiers, so we should get a fresh disjunction.
     assert!(split.is_some(), "expected disjunction split");
@@ -389,7 +405,7 @@ fn remove_permutations_drops_renamed_variants() {
     let mut store = EquationStore::empty();
     let id = store.add_disj(vec![keep.clone(), renamed, wider.clone()]);
     let store = store
-        .remove_permutations(&h, id, &v1, &v2)
+        .remove_permutations(&h, id, &v1, &v2, None)
         .expect("remove_permutations");
     let kept = &store
         .conj
@@ -398,6 +414,49 @@ fn remove_permutations_drops_renamed_variants() {
         .expect("split survives")
         .substs;
     assert_eq!(kept, &vec![keep, wider]);
+}
+
+/// With a trace, `removePermutations` records for a drop up to renaming
+/// the matcher its test found, in the dropped substitution's own names
+/// (certificate export): here `z.3 -> y.1`, `z.4 -> y.2`.
+#[test]
+fn remove_permutations_traces_the_renaming() {
+    // `require_maude_path` fails the test when no maude is found, unless
+    // TAM_ALLOW_NO_MAUDE=1 accepts the skip; say so then.
+    let Some(path) = require_maude_path() else {
+        eprintln!("SKIPPED: no maude found (TAM_ALLOW_NO_MAUDE=1)");
+        return;
+    };
+    let sig = tamarin_term::maude_sig::pair_maude_sig();
+    let h = tamarin_term::algebra_session::AlgebraSession::start(&path, sig).expect("start");
+    use tamarin_term::function_symbols::{pair_sym, FunSym};
+    use tamarin_term::term::{f_app, Term};
+    use tamarin_term::vterm::Lit;
+    let msg = |n: &'static str, i: u64| LVar::new(n, LSort::Msg, i);
+    let var = |n: &'static str, i: u64| -> LNTerm { Term::Lit(Lit::Var(msg(n, i))) };
+    let pair = |t: LNTerm| f_app(FunSym::NoEq(pair_sym()), vec![t.clone(), t]);
+    let v1 = msg("x", 1);
+    let v2 = msg("x", 2);
+    let keep = SubstVFresh::from_list(vec![(v1, pair(var("y", 1))), (v2, var("y", 2))]);
+    let renamed = SubstVFresh::from_list(vec![(v1, pair(var("z", 3))), (v2, var("z", 4))]);
+    let mut store = EquationStore::empty();
+    let id = store.add_disj(vec![keep.clone(), renamed.clone()]);
+    let mut trace = Vec::new();
+    store
+        .remove_permutations(&h, id, &v1, &v2, Some(&mut trace))
+        .expect("remove_permutations");
+    assert_eq!(trace.len(), 1);
+    let drop = &trace[0];
+    assert_eq!(
+        (&drop.dropped, &drop.of, drop.by),
+        (&renamed, &keep, "upToRenaming")
+    );
+    let mut got = drop.renaming.clone().expect("a matcher");
+    got.sort();
+    assert_eq!(
+        got,
+        vec![(msg("z", 3), var("y", 1)), (msg("z", 4), var("y", 2))]
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -774,7 +833,7 @@ fn remove_permutations_matches_the_pairwise_reference() {
                 let mut store = EquationStore::empty();
                 let id = store.add_disj(substs.clone());
                 let store = store
-                    .remove_permutations(&h, id, &v1, &v2)
+                    .remove_permutations(&h, id, &v1, &v2, None)
                     .expect("remove_permutations");
                 let got = &store
                     .conj
@@ -845,6 +904,7 @@ fn add_eqs_ac_free_var_var_uses_haskell_orientation() {
                 lhs: lt1.clone(),
                 rhs: le10,
             }],
+            None,
         )
         .expect("add_eqs");
     assert!(split.is_none(), "var-var unification produces a single mgu");
@@ -878,13 +938,18 @@ fn add_eqs_idempotent_for_already_implied_eq() {
                 lhs: tx.clone(),
                 rhs: ty.clone(),
             }],
+            None,
         )
         .expect("first add_eqs");
     let dom_before: Vec<LVar> = store.subst.dom().copied().collect();
 
     // Repeat — should be a no-op.
     let _ = store
-        .add_eqs(&h, &[tamarin_term::rewriting::Equal { lhs: tx, rhs: ty }])
+        .add_eqs(
+            &h,
+            &[tamarin_term::rewriting::Equal { lhs: tx, rhs: ty }],
+            None,
+        )
         .expect("second add_eqs");
     let dom_after: Vec<LVar> = store.subst.dom().copied().collect();
     assert_eq!(
@@ -927,7 +992,7 @@ fn add_eqs_sends_an_open_natural_sum_to_the_backend() {
     let sig = tamarin_term::maude_sig::nat_maude_sig();
     let h = tamarin_term::algebra_session::AlgebraSession::start(&path, sig).expect("start");
     let mut store = EquationStore::empty();
-    store.add_eqs(&h, &[eq]).expect("add_eqs");
+    store.add_eqs(&h, &[eq], None).expect("add_eqs");
     assert_ne!(store.subst.image_of(&n), Some(&sum), "{store:?}");
 }
 
@@ -947,7 +1012,7 @@ fn add_eqs_unsatisfiable_sets_store_false() {
     let lhs: LNTerm = pair(msg_var("a", 1), msg_var("b", 2));
     let rhs: LNTerm = pk(msg_var("c", 3));
     let mut store = EquationStore::empty();
-    let _ = store.add_eqs(&h, &[tamarin_term::rewriting::Equal { lhs, rhs }]);
+    let _ = store.add_eqs(&h, &[tamarin_term::rewriting::Equal { lhs, rhs }], None);
     assert!(
         store.is_false(),
         "constructor mismatch must set store to false"
@@ -1196,7 +1261,12 @@ fn abstract_fun_rejects_a_list_arity_mismatch() {
         LNSubstVFresh::from_list(vec![(x, list(2))]),
         LNSubstVFresh::from_list(vec![(x, list(3))]),
     ];
-    let _ = simp_abstract_fun(&mut Default::default(), &LNSubst::empty(), &substs);
+    let _ = simp_abstract_fun(
+        &mut Default::default(),
+        &LNSubst::empty(),
+        &substs,
+        &mut Vec::new(),
+    );
 }
 
 /// A store's copies share each disjunction's substitutions until one copy
@@ -1224,4 +1294,200 @@ fn disjunction_substitutions_are_copied_on_write_and_compare_as_vecs() {
     assert!(!unsorted.is_set_ordered());
     let repeated = DisjSubsts::from(vec![fresh_subst_n(0), fresh_subst_n(0)]);
     assert!(!repeated.is_set_ordered());
+}
+
+/// Certificate export: the singleton pass lists the variables it draws for
+/// the fresh variables of the substitution it folds (`freshToFree`), and a
+/// pass that draws nothing lists none.
+#[test]
+fn simp_trace_lists_the_variables_a_pass_draws() {
+    let Some(path) = require_maude_path() else {
+        return;
+    };
+    let algebra = tamarin_term::algebra_session::AlgebraSession::start(
+        &path,
+        tamarin_term::maude_sig::pair_maude_sig(),
+    )
+    .expect("start");
+    let mut store = EquationStore::empty();
+    // `y.7` in two bindings, so that `removeRenamings` leaves them
+    store.add_disj(vec![subst_xy(&[(0, 7), (1, 7)])]);
+    let mut fresh = FastFreshState::seeded(20);
+    let mut trace = Vec::new();
+    let store = store
+        .simp_traced(&algebra, &mut fresh, |_, _| Ok(false), Some(&mut trace))
+        .expect("simp");
+    let step = trace
+        .iter()
+        .find(|s| s.rule == "singleton")
+        .expect("the singleton is folded");
+    let image = store
+        .subst
+        .image_of(&LVar::new("x", LSort::Msg, 0))
+        .expect("x is bound");
+    let mut drawn = Vec::new();
+    image.for_each_free(&mut |v: &LVar| drawn.push(*v));
+    assert_eq!(step.new, drawn, "the variable of the fold is new");
+    // the local variable of the alternative and the new variable it became
+    assert_eq!(step.locals, vec![(LVar::new("y", LSort::Msg, 7), drawn[0])]);
+    assert!(drawn.iter().all(|v| v.idx >= 20), "drawn from the counter");
+    assert!(trace
+        .iter()
+        .filter(|s| s.rule != "singleton")
+        .all(|s| s.new.is_empty()));
+}
+
+/// `locals` of a singleton fold whose renaming re-sorts the arguments of an
+/// AC symbol: the renaming is the one `freshToFree` applied, so renaming the
+/// alternative with it gives the factor.
+#[test]
+fn singleton_locals_are_the_renaming_of_the_fold_under_ac() {
+    use tamarin_term::function_symbols::AcSym;
+    use tamarin_term::subst::apply_vterm;
+    use tamarin_term::term::{f_app_ac, Term};
+    use tamarin_term::vterm::Lit;
+    let v = |n: &'static str, i: u64| Term::Lit(Lit::Var(LVar::new(n, LSort::Msg, i)));
+    // `b.1 < a.2` in the term order, and the renamed `a`, `b` the other way
+    let alt = LNSubstVFresh::from_list(vec![(
+        LVar::new("x", LSort::Msg, 0),
+        f_app_ac(AcSym::Union, vec![v("a", 2), v("b", 1), v("c", 3)]),
+    )]);
+    let mut fresh = FastFreshState::seeded(20);
+    let mut locals = Vec::new();
+    let (factor, _) = simp_singleton(
+        &mut fresh,
+        &LNSubst::empty(),
+        std::slice::from_ref(&alt),
+        &mut locals,
+    )
+    .unwrap();
+    assert_eq!(locals.len(), 3);
+    let renaming = LNSubst::from_list(
+        locals
+            .iter()
+            .map(|(l, n)| (*l, Term::Lit(Lit::Var(*n))))
+            .collect::<Vec<_>>(),
+    );
+    for (dom, t) in alt.iter() {
+        assert_eq!(
+            apply_vterm(&renaming, t.clone()),
+            *factor.image_of(dom).unwrap()
+        );
+    }
+    assert!(locals.iter().all(|(_, n)| n.idx >= 20));
+}
+
+/// Exploratory (certificate export, candidate soundness question): whether
+/// `removePermutations`' tests up to renaming, a one-way matching of the
+/// dropped unifier onto the kept one, ever find a matcher that is not a
+/// renaming (the kept unifier a strict instance of the dropped one), on the
+/// unifiers of `x.1 ++ x.2 =? t` for every multiset union `t` of two to four
+/// arguments over two public constants and three message variables, on the
+/// Maude and native backends. Prints what it finds.
+#[test]
+#[ignore = "exploratory: run with --ignored --nocapture; prints the drops it finds"]
+fn remove_permutations_renamings_on_union_unifiers() {
+    // `require_maude_path` fails the test when no maude is found, unless
+    // TAM_ALLOW_NO_MAUDE=1 accepts the skip; say so then.
+    let Some(path) = require_maude_path() else {
+        eprintln!("SKIPPED: no maude found (TAM_ALLOW_NO_MAUDE=1)");
+        return;
+    };
+    use tamarin_term::algebra_backend::AlgebraBackend;
+    use tamarin_term::function_symbols::AcSym;
+    use tamarin_term::lterm::pub_term;
+    use tamarin_term::term::{f_app_ac, Term};
+    use tamarin_term::vterm::Lit;
+    let msg = |n: &'static str, i: u64| LVar::new(n, LSort::Msg, i);
+    let var = |v: LVar| -> LNTerm { Term::Lit(Lit::Var(v)) };
+    let atoms: Vec<LNTerm> = vec![
+        pub_term("a"),
+        pub_term("b"),
+        var(msg("z", 10)),
+        var(msg("z", 11)),
+        var(msg("z", 12)),
+    ];
+    let (v1, v2) = (msg("x", 1), msg("x", 2));
+    let mut targets: Vec<Vec<usize>> = Vec::new();
+    for k in 2..=4usize {
+        let mut idx = vec![0usize; k];
+        loop {
+            targets.push(idx.clone());
+            let mut p = k;
+            loop {
+                if p == 0 {
+                    break;
+                }
+                p -= 1;
+                if idx[p] + 1 < atoms.len() {
+                    idx[p] += 1;
+                    for q in p + 1..k {
+                        idx[q] = idx[p];
+                    }
+                    break;
+                }
+                if p == 0 {
+                    p = usize::MAX;
+                    break;
+                }
+            }
+            if p == usize::MAX {
+                break;
+            }
+        }
+    }
+    for backend in [AlgebraBackend::Maude, AlgebraBackend::Native] {
+        let h = tamarin_term::algebra_session::AlgebraSession::start_with_backend(
+            &path,
+            tamarin_term::maude_sig::mset_maude_sig(),
+            backend,
+        )
+        .expect("start");
+        let (mut problems, mut drops, mut by_renaming, mut not_renaming) = (0, 0, 0, 0);
+        for t in &targets {
+            let rhs = f_app_ac(AcSym::Union, t.iter().map(|i| atoms[*i].clone()).collect());
+            let lhs = f_app_ac(AcSym::Union, vec![var(v1), var(v2)]);
+            let mut store = EquationStore::empty();
+            let Ok(Some(id)) = store.add_eqs(
+                &h,
+                &[tamarin_term::rewriting::Equal {
+                    lhs,
+                    rhs: rhs.clone(),
+                }],
+                None,
+            ) else {
+                continue;
+            };
+            problems += 1;
+            let mut trace = Vec::new();
+            store
+                .remove_permutations(&h, id, &v1, &v2, Some(&mut trace))
+                .expect("remove_permutations");
+            for d in &trace {
+                drops += 1;
+                if d.by == "swap" {
+                    continue;
+                }
+                by_renaming += 1;
+                let r = d.renaming.clone().unwrap_or_default();
+                let images: Vec<&LNTerm> = r.iter().map(|(_, t)| t).collect();
+                let vars_only = images.iter().all(|t| matches!(t, Term::Lit(Lit::Var(_))));
+                let injective = images
+                    .iter()
+                    .enumerate()
+                    .all(|(i, t)| !images[..i].contains(t));
+                if d.renaming.is_none() || !vars_only || !injective {
+                    not_renaming += 1;
+                    println!(
+                        "{backend:?} t = {rhs:?}\n  {} dropped {:?}\n  kept {:?}\n  matcher {:?}",
+                        d.by, d.dropped, d.of, d.renaming
+                    );
+                }
+            }
+        }
+        println!(
+            "{backend:?}: {problems} problems with a disjunction, {drops} drops, \
+             {by_renaming} up to renaming, {not_renaming} not by a renaming"
+        );
+    }
 }
