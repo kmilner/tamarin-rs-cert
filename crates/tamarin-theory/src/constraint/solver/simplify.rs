@@ -53,20 +53,106 @@ fn merge_last_injective_fact_nodes(
         return Ok(SystemOutcome::Linear);
     }
     let mut equations = Vec::new();
-    for (_, j, k) in candidates {
-        if reachable_set_adj(adj.map(), &j, false).contains(&k)
-            || reachable_set_adj(adj.map(), &k, false).contains(&j)
-        {
-            red.mark_contradictory();
-            return Ok(SystemOutcome::Contradictory);
+    let mut ordered = None;
+    for &(_, j, k) in &candidates {
+        if reachable_set_adj(adj.map(), &j, false).contains(&k) {
+            ordered = Some((j, k));
+            break;
+        }
+        if reachable_set_adj(adj.map(), &k, false).contains(&j) {
+            ordered = Some((k, j));
+            break;
         }
         let eq = Equal { lhs: j, rhs: k };
         if !equations.contains(&eq) {
             equations.push(eq);
         }
     }
+    if red.sys.cert_on() {
+        let ev = cert_last_inj_merge(red.ctx, &red.sys, &adj, &candidates, ordered, &equations);
+        red.sys.cert_emit(|| ev);
+    }
+    if ordered.is_some() {
+        red.mark_contradictory();
+        return Ok(SystemOutcome::Contradictory);
+    }
     let result = red.solve_node_id_eqs(&equations);
     complete_solve(red, result)
+}
+
+/// The certificate's `lastInjMerge` event (see the module documentation of
+/// `cert`): each candidate `(i, j, k)` with the edge `i -> k` of its
+/// injective fact, the place of `j` with that fact, and the order path
+/// `i < j` by which `j` came after `i`; the order path between `j` and `k`
+/// if one candidate is ordered (the contradiction), and the equations that
+/// the merge solves otherwise, in their order (`[j, k]`).
+fn cert_last_inj_merge(
+    ctx: &crate::constraint::solver::context::ProofContext,
+    sys: &crate::constraint::system::System,
+    adj: &crate::constraint::system::PrebuiltAdj,
+    candidates: &[(
+        crate::constraint::constraints::NodeId,
+        crate::constraint::constraints::NodeId,
+        crate::constraint::constraints::NodeId,
+    )],
+    ordered: Option<(
+        crate::constraint::constraints::NodeId,
+        crate::constraint::constraints::NodeId,
+    )>,
+    equations: &[tamarin_term::rewriting::Equal<crate::constraint::constraints::NodeId>],
+) -> serde_json::Value {
+    use crate::constraint::solver::cert;
+    use serde_json::{json, Value};
+    let rules = sys.node_rule_map();
+    let cand = |&(i, j, k): &(
+        crate::constraint::constraints::NodeId,
+        crate::constraint::constraints::NodeId,
+        crate::constraint::constraints::NodeId,
+    )| {
+        // as `injective_interference_candidates` finds it: the first edge
+        // `i -> k` (in the edge order) out of a conclusion with an
+        // injective tag that a premise or conclusion of `j` shares, with
+        // its first term
+        let mut edges: Vec<_> = sys
+            .edges
+            .iter()
+            .filter(|e| e.src.0 == i && e.tgt.0 == k)
+            .collect();
+        edges.sort();
+        let found = edges.into_iter().find_map(|e| {
+            let fa = rules.get(&i)?.conclusions.get(e.src.1 .0)?;
+            if !ctx.is_injective_tag(&fa.tag) {
+                return None;
+            }
+            let same = |g: &crate::fact::LNFact| {
+                g.tag == fa.tag && g.terms().first() == fa.terms().first()
+            };
+            let jr = rules.get(&j)?;
+            let at = match jr.premises.iter().position(same) {
+                Some(p) => json!({"prem": p}),
+                None => json!({"conc": jr.conclusions.iter().position(same)?}),
+            };
+            Some((json!([cert::conc_pos(&e.src), cert::prem_pos(&e.tgt)]), at))
+        });
+        let (edge, at) = found.unwrap_or((Value::Null, Value::Null));
+        json!({
+            "i": cert::var(&i), "j": cert::var(&j), "k": cert::var(&k),
+            "edge": edge, "at": at, "ij": cert::order_path(sys, adj, &i, &j),
+        })
+    };
+    json!({
+        "ev": "lastInjMerge",
+        "cands": candidates.iter().map(cand).collect::<Vec<_>>(),
+        "ordered": ordered.map_or(Value::Null, |(a, b)| cert::order_path(sys, adj, &a, &b)),
+        "eqs": if ordered.is_some() {
+            Value::Null
+        } else {
+            equations
+                .iter()
+                .map(|e| json!([cert::var(&e.lhs), cert::var(&e.rhs)]))
+                .collect::<Value>()
+        },
+    })
 }
 
 /// Whether an edge into `k` leaves a conclusion whose fact tag is
@@ -857,8 +943,15 @@ fn cert_valuation(
             "to": cert::var(&b),
             "path": cert::order_path(sys, adj, &a, &b),
         }),
-        W::LastBefore => serde_json::json!({"rule": "lastBefore"}),
-        W::LastNonUnifiable => serde_json::json!({"rule": "lastNonUnifiable"}),
+        // `inTrace`: why the atom's other node is in the trace
+        W::LastBefore => serde_json::json!({
+            "rule": "lastBefore",
+            "inTrace": less_node(atom, false).map_or(serde_json::Value::Null, |j| cert::in_trace(sys, &j)),
+        }),
+        W::LastNonUnifiable => serde_json::json!({
+            "rule": "lastNonUnifiable",
+            "inTrace": less_node(atom, true).map_or(serde_json::Value::Null, |i| cert::in_trace(sys, &i)),
+        }),
         W::Equal => serde_json::json!({"rule": "equal"}),
         W::NotUnifiable => serde_json::json!({"rule": "notUnifiable"}),
         W::NodesNonUnifiable => serde_json::json!({"rule": "nodesNonUnifiable"}),
@@ -875,12 +968,27 @@ fn cert_valuation(
                 "rule": "after",
                 "node": cert::var(&k),
                 "path": n.map_or(serde_json::Value::Null, |n| cert::order_path(sys, adj, &n, &k)),
+                "inTrace": cert::in_trace(sys, &k),
             })
         }
-        W::LastAtomNonUnifiable => serde_json::json!({"rule": "lastAtomNonUnifiable"}),
+        W::LastAtomNonUnifiable => serde_json::json!({
+            "rule": "lastAtomNonUnifiable",
+            "last": sys.last_atom.as_ref().map_or(serde_json::Value::Null, cert::var),
+        }),
         W::SubtermStore => serde_json::json!({"rule": "subtermStore"}),
     };
     serde_json::json!({"atom": cert::atom_ln(atom), "value": value, "why": why})
+}
+
+/// The first (`first`) or second node of a less atom.
+fn less_node(
+    atom: &crate::atom::Atom<tamarin_term::lterm::LNTerm>,
+    first: bool,
+) -> Option<crate::constraint::constraints::NodeId> {
+    match atom {
+        crate::atom::ProtoAtom::Less(i, j) => eq_node_id(if first { i } else { j }),
+        _ => None,
+    }
 }
 
 /// The node id `partial_atom_valuation_with` reads out of a timepoint term

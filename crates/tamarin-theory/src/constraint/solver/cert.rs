@@ -21,7 +21,9 @@
 //! construction rules and `coerce`) and `crDestruct` (the destruction
 //! rules).  A premise goal draws its candidates from
 //! `protocol` and `construct`, an action at a new node from the rules of
-//! all three with an action, and a chain extension from `destruct`.  For a proof outside the
+//! all three with an action, and a chain extension from `destruct`.  A
+//! proof by induction also has `restrictions` (see "Induction and the last
+//! node").  For a proof outside the
 //! checker's fragment the file has `"fragment": false` and `reasons` (a
 //! sorted list of what is outside) instead of `sources`, `proof` and
 //! `prunedOther` (but see "Forced export"); for a proof that could not be
@@ -679,10 +681,14 @@
 //!   the event before it (what made the formula false, often `allInst` or
 //!   `evalAtoms`); `null` if the log has no such event (the formula was
 //!   false before the log).
-//! - `NodeAfterLast`: `{"last", "after", "path": [step]}`, a path of order
-//!   steps from `last` to the node `after` it.
-//! - `NonInjectiveFactInstance`: `{"i", "j", "k"}`, the nodes of the
-//!   contradiction itself; `SuperfluousLearn`: `{"term", "node"}`.
+//! - `NodeAfterLast`: `{"last", "after", "path": [step], "inTrace"}`, a
+//!   path of order steps from `last` to the node `after` it, and why
+//!   `after` is in the trace (`inTrace`, see "Induction and the last node").
+//! - `NonInjectiveFactInstance`: `{"i", "j", "k", "lastIncompatible"}`, the
+//!   nodes of the contradiction itself, and whether the detector found it
+//!   by its second test (`j` not before `k`, `k` the last node and the
+//!   rules of `j` and `k` not unifiable) instead of by `j < k`;
+//!   `SuperfluousLearn`: `{"term", "node"}`.
 //! - `SubtermCyclic`: always `null` (the subterm store records only that it
 //!   is false).
 //!
@@ -786,19 +792,22 @@
 //! - `sameNode` (`i < i`: false); `before` (`{"from", "to", "path"}`: an
 //!   order path `from < to`; for `i < j` it makes the atom false when it
 //!   goes from `j` to `i` and true when it goes from `i` to `j`, and for
-//!   `i = j` false); `lastBefore` (`i < j` with `i` the last node and `j` a
-//!   node, the last node or the time of an unsolved action: false);
-//!   `lastNonUnifiable` (`i < j` with `j` the last node, `i` in the trace
-//!   and their rules not unifiable: true).
+//!   `i = j` false); `lastBefore` (`{"inTrace"}`: `i < j` with `i` the last
+//!   node and `j` a node, the last node or the time of an unsolved action:
+//!   false); `lastNonUnifiable` (`{"inTrace"}`: `i < j` with `j` the last
+//!   node, `i` in the trace and their rules not unifiable: true).
+//!   `inTrace` says why `j` (`lastBefore`) or `i` (`lastNonUnifiable`) is
+//!   in the trace (see "Induction and the last node").
 //! - `equal` (`x = x`: true); `notUnifiable` (`x = y` without a unifier
 //!   modulo the theory: false); `nodesNonUnifiable` (`i = j` for nodes
 //!   whose rules are not unifiable: false).
 //! - `actionGoal` (`{"solved"}`: `fa @ i` is an action goal, solved or not:
 //!   true); `nodeAction` (`{"act"}`: action `act` of node `i`: true);
 //!   `noUnifiableAction` (no action of node `i` unifies with `fa`: false).
-//! - `isLast` (true); `after` (`{"node", "path"}`: a node of the trace after
-//!   `i`: false); `lastAtomNonUnifiable` (the rules of `i` and of the last
-//!   node are not unifiable: false).
+//! - `isLast` (true); `after` (`{"node", "path", "inTrace"}`: a node of the
+//!   trace after `i`, the order path from `i` to it and why it is in the
+//!   trace: false); `lastAtomNonUnifiable` (`{"last"}`: the rules of `i`
+//!   and of the last node `last` are not unifiable: false).
 //! - `subtermStore` (a subterm atom that the subterm store decides).
 //! The non-unifiability grounds (`notUnifiable`, `nodesNonUnifiable`,
 //! `lastNonUnifiable`, `noUnifiableAction`, `lastAtomNonUnifiable`) and
@@ -832,16 +841,79 @@
 //! equal are kept once.
 //!
 //! Forced export (`--cert-force`).  A certificate whose reasons are all
-//! of the form `contradiction <Kind>` is written in full anyway, for
-//! negative tests of the checker: the top level has `"fragment": false`,
+//! of the form `contradiction <Kind>` or `last atom` is written in full
+//! anyway, for negative tests of the checker and for developing its
+//! builder: the top level has `"fragment": false`,
 //! `reasons` as a certificate without a proof, and `"forced":
 //! true`, and then `sources`, `proof` and `prunedOther` as for a proof in
 //! the fragment.  The leaves and `pruned` entries of the unsupported
 //! contradictions are the ones above, with `unsupported`.  Every other
-//! reason (an AC or C symbol with rewrite rules, induction, `last` and
-//! subterm atoms, a chain through a multiset union, ...) still gives a
-//! certificate without a proof.  Without the option, or for a proof in the
-//! fragment, the file is the same as without it (no `forced`).
+//! reason (an AC or C symbol with rewrite rules, subterm atoms, a chain
+//! through a multiset union, ...) still gives a certificate without a
+//! proof.  Without the option, or for a proof in the fragment, the file is
+//! the same as without it (no `forced`).  (A proof by induction needs no
+//! forcing: the events below cover the method and the rules of the last
+//! node.)
+//!
+//! # Induction and the last node
+//!
+//! A proof whose root method is `induction` (Tamarin's `ginduct`) has the
+//! header field `restrictions`: `[{"name", "safety"}]`, the theory's
+//! restrictions in their order, `safety` true for those that the initial
+//! system keeps as lemmas (Tamarin's `isSafetyFormula`: closed, no
+//! existential, no `last`; they are not inducted over, and the sources are
+//! precomputed with them) and false for those conjoined into the system's
+//! formula after the negated lemma (`formulaToSystem`).  No other
+//! certificate has the field.
+//!
+//! `induction` — `{"case", "f", "neg", "ih"?}`: the first event of each of
+//! the two cases' logs (after `step`), `case` its name (`"empty_trace"`,
+//! `"non_empty_trace"`).  `neg` is the system's one formula, the one
+//! inducted over (the negated lemma, conjoined with the non-safety
+//! restrictions); `f` the formula that the case's system gets instead, as
+//! `ginduct` built it: in `empty_trace` `true` or `false` (whether the empty
+//! trace satisfies `neg`), in `non_empty_trace` the conjunction (`gconj`,
+//! flattened) of `neg` and the induction hypothesis `ih`
+//! (`toInductionHypothesis`: `neg` on the trace without its last position,
+//! with `last` atoms).  A `last` atom is `{"last": term}` as in every
+//! formula.
+//!
+//! Reasons.  A `last` atom of the initial system (in the lemma, a
+//! restriction or a reused lemma, not one of the induction hypothesis) is
+//! the reason `last atom`; a negated subterm atom is the reason `negated
+//! subterm atom` (an event `unsupported` with `f`).  The events below
+//! record every rule of the solver that reads the last node:
+//!
+//! `last` — `{"node", "was"}`: the atom `last(node)` is inserted (Tamarin's
+//! `insertLast`).  `was` is the last node before (`null` if none: `node`
+//! becomes the last node); if `was` is another node, the `eqs` of the node
+//! equation `node = was` follow (`solveNodeIdEqs`).
+//!
+//! `fnegLast` — `{"f", "last", "fresh", "new"}`: the formula `f` =
+//! `¬last(i)` is solved by the disjunction `last < i ∨ i < last` (the
+//! `fdisj` that follows), `last` the last node.  With `fresh` the system
+//! had none, and `last` is drawn for it (`freshLVar "last"`) and becomes
+//! the last node (`new` lists it; `[]` otherwise).
+//!
+//! `lastInjMerge` — `{"cands", "ordered", "eqs"}`: Tamarin's
+//! `mergeLastInjectiveFactNodes`.  `cands` lists the candidates `{"i",
+//! "j", "k", "edge": [c, p], "at", "ij"}`: `k` is the last node, the edge
+//! from conclusion `c` of `i` to premise `p` of `k` carries a fact with an
+//! injective tag, `at` (`{"prem"|"conc": idx}`) is the premise or
+//! conclusion of `j` with that tag and first term, and `ij` the order path
+//! `i < j` (the solver reads `j` off the nodes after `i`).  If some
+//! candidate has `j` and `k` ordered, `ordered` is the order path between
+//! them (from `j` to `k` or from `k` to `j`) of the first such candidate
+//! in the order of `cands`, and the system is contradictory (`eqs` is
+//! `null`);
+//! otherwise `ordered` is `null` and `eqs` lists the node equations `[j,
+//! k]` that are solved, in their order, by the `eqs` events that follow.
+//!
+//! `inTrace` (in the grounds `lastBefore`, `lastNonUnifiable`, `after`
+//! and the witness of `NodeAfterLast`): why a node is in the trace, in
+//! the order Tamarin's `isInTrace` asks: `{"node": i}` (a node of the
+//! graph), `"last"` (the last node) or `{"action": fact}` (the time of an
+//! unsolved action goal of `fact`).
 //!
 //! # Debug: snapshots of the system
 //!
@@ -1873,8 +1945,37 @@ fn atom(a: &Atom<BLNTerm>) -> Value {
         ProtoAtom::Subterm(l, r) => {
             json!({"unsupported": "subterm atom", "subterm": [bterm(l), bterm(r)]})
         }
-        ProtoAtom::Last(t) => json!({"unsupported": "last atom", "last": bterm(t)}),
+        // (a `last` atom of the initial system is a reason, see
+        // `user_last`; the induction hypothesis's are not)
+        ProtoAtom::Last(t) => json!({"last": bterm(t)}),
         ProtoAtom::Syntactic(_) => json!({"unsupported": "syntactic atom"}),
+    }
+}
+
+/// Whether `g` has a `last` atom (in a guard or in its body).
+fn has_last_atom(g: &Guarded) -> bool {
+    match g {
+        Guarded::Atom(a) => matches!(a, ProtoAtom::Last(_)),
+        Guarded::GGuarded { guards, body, .. } => {
+            guards.iter().any(|a| matches!(a, ProtoAtom::Last(_))) || has_last_atom(body)
+        }
+        Guarded::Disj(xs) | Guarded::Conj(xs) => xs.iter().any(has_last_atom),
+    }
+}
+
+/// Why the node `i` is in the trace (Tamarin's `isInTrace`, in its order):
+/// `{"node": i}` (a node of the graph), `"last"` (the last node), or
+/// `{"action": fact}` (the time of an unsolved action goal of `fact`);
+/// `null` if it is not.
+pub fn in_trace(sys: &crate::constraint::system::System, i: &LVar) -> Value {
+    if sys.nodes.iter().any(|(n, _)| n == i) {
+        json!({"node": var(i)})
+    } else if sys.is_last(i) {
+        json!("last")
+    } else if let Some((_, fa)) = sys.unsolved_action_atoms().find(|(n, _)| n == i) {
+        json!({"action": fact(fa)})
+    } else {
+        Value::Null
     }
 }
 
@@ -2390,6 +2491,20 @@ pub struct ExportedProof {
     snapshots: Vec<String>,
     /// The theory's rules, by class (`rules`).
     rules: Value,
+    /// Whether the lemma's initial system has a `last` atom (in its formula
+    /// or its lemmas: the lemma, a restriction or a reused lemma), which the
+    /// checker does not have (reason `last atom`).
+    user_last: bool,
+    /// The theory's restrictions, `[{"name", "safety"}]` (the header's
+    /// `restrictions` of a proof by induction); `null` if not set.
+    restrictions: Value,
+}
+
+impl ExportedProof {
+    /// Set the theory's restrictions for the header (see `restrictions`).
+    pub fn set_restrictions(&mut self, restrictions: Value) {
+        self.restrictions = restrictions;
+    }
 }
 
 /// The logs of a proof tree, each once: a case's log and the logs of the
@@ -2443,6 +2558,11 @@ pub fn export_proof(
     mut sys: crate::constraint::system::System,
     root: &crate::constraint::solver::search::ProofNode,
 ) -> Result<ExportedProof, ExportError> {
+    let user_last = sys
+        .formulas
+        .iter()
+        .chain(sys.lemmas.iter())
+        .any(|g| has_last_atom(g));
     let sink = CertSink::new();
     let other = CertSink::new();
     sys.set_cert_log(Some(
@@ -2468,6 +2588,8 @@ pub fn export_proof(
             "construct": class(&classified.construct),
             "destruct": class(&classified.destruct),
         }),
+        user_last,
+        restrictions: Value::Null,
     })
 }
 
@@ -2509,7 +2631,8 @@ fn unsupported_contradiction(
             | Contradiction::FormulasFalse
             | Contradiction::IncompatibleEqs
             | Contradiction::ForbiddenKD
-            | Contradiction::ImpossibleChain,
+            | Contradiction::ImpossibleChain
+            | Contradiction::NodeAfterLast(..),
         ) => None,
         Some(other) => {
             // the kind of contradiction, without its arguments
@@ -2860,7 +2983,13 @@ pub fn contradiction_witness(
                 .unwrap_or(Value::Null));
         }
         Contradiction::NonInjectiveFactInstance(i, j, k) => {
-            return Ok(json!({"i": var(i), "j": var(j), "k": var(k)}));
+            // whether the detector's other test (`k` the last node, the
+            // rules of `j` and `k` not unifiable) is the one that holds
+            let last_incompatible =
+                crate::constraint::solver::contradictions::non_injective_by_last(ctx, sys, j, k)?;
+            return Ok(json!({
+                "i": var(i), "j": var(j), "k": var(k), "lastIncompatible": last_incompatible,
+            }));
         }
         Contradiction::SuperfluousLearn(t, i) => {
             return Ok(json!({"term": term(t), "node": var(i)}));
@@ -2902,6 +3031,7 @@ pub fn contradiction_witness(
             "last": var(&last),
             "after": var(&after),
             "path": path.iter().map(|s| order_step(sys, s)).collect::<Vec<_>>(),
+            "inTrace": in_trace(sys, &after),
         }),
     })
 }
@@ -2938,12 +3068,9 @@ fn export_node(
         ProofMethod::SolveGoal(g) => goal(g),
         _ => Value::Null,
     };
-    // What the method itself uses outside the checker's fragment; the walk
-    // goes on, so that the certificate names everything the proof needs.
-    let mut unsupported = Value::Null;
     match &node.method {
-        ProofMethod::Simplify | ProofMethod::SolveGoal(_) => {}
-        ProofMethod::Induction => unsupported = json!("induction"),
+        // (each case of an induction starts with its `induction` event)
+        ProofMethod::Simplify | ProofMethod::SolveGoal(_) | ProofMethod::Induction => {}
         ProofMethod::Finished(MethodResult::Contradictory(kind)) => {
             // A proof read from the theory file says `contradiction` without
             // its kind (`Contradictory(None)`); the replay accepts it when
@@ -3044,9 +3171,6 @@ fn export_node(
         "cases": out_cases,
         "pruned": pruned,
     });
-    if !unsupported.is_null() {
-        out["unsupported"] = unsupported;
-    }
     if let Some(stale) = stale {
         out["staleGoal"] = stale;
     }
@@ -3205,12 +3329,23 @@ fn is_contradiction_reason(reason: &str) -> bool {
     reason.starts_with("contradiction ")
 }
 
+/// Whether `--cert-force` writes the proof of a certificate with this
+/// reason: a contradiction the checker does not have, or a `last` atom of
+/// the lemma, a restriction or a reused lemma (the log is complete; the
+/// checker has no `last` outside the induction hypothesis).
+fn is_forceable_reason(reason: &str) -> bool {
+    is_contradiction_reason(reason) || reason == USER_LAST_REASON
+}
+
+/// The reason of a `last` atom in the lemma's initial system.
+const USER_LAST_REASON: &str = "last atom";
+
 /// The certificate file for a lemma: the proof tree with the sources it
 /// refers to, or the reason why the proof is outside the checker's fragment.
 /// With `force` (`--cert-force`), a proof that is outside only by
-/// contradictions the checker does not have (see `is_contradiction_reason`)
-/// still gets its proof tree, with `fragment: false`, the reasons, and
-/// `forced: true`.
+/// contradictions the checker does not have or by a `last` atom of its
+/// initial system (see `is_forceable_reason`) still gets its proof tree,
+/// with `fragment: false`, the reasons, and `forced: true`.
 pub fn certificate(
     theory: &str,
     lemma: &str,
@@ -3304,6 +3439,9 @@ fn certificate_into(
         reasons: std::collections::BTreeSet::new(),
     };
     collect_outside(&ex.proof, &mut scan);
+    if ex.user_last {
+        scan.reasons.insert(USER_LAST_REASON.to_string());
+    }
     ex.unfit
         .iter()
         .for_each(|p| collect_outside_pruned(p, &mut scan));
@@ -3319,9 +3457,8 @@ fn certificate_into(
                 .for_each(|p| collect_outside_pruned(p, &mut scan));
         }
     }
-    let forced = force
-        && !scan.reasons.is_empty()
-        && scan.reasons.iter().all(|r| is_contradiction_reason(r));
+    let forced =
+        force && !scan.reasons.is_empty() && scan.reasons.iter().all(|r| is_forceable_reason(r));
     if !scan.reasons.is_empty() && !forced {
         out.push_str(&outside(scan.reasons).to_string());
         return Ok(());
@@ -3365,6 +3502,12 @@ fn certificate_into(
             "lemma": lemma,
         })
     };
+    // the restrictions of a proof by induction (see "Induction")
+    if ex.proof.get("method").and_then(Value::as_str) == Some("induction")
+        && !ex.restrictions.is_null()
+    {
+        head["restrictions"] = std::mem::take(&mut ex.restrictions);
+    }
     head["rules"] = std::mem::take(&mut ex.rules);
     let head = head.to_string();
     out.push_str(head.strip_suffix('}').unwrap_or(&head));
@@ -3391,6 +3534,54 @@ fn certificate_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `inTrace`: a node of the graph, the last node, or the time of an
+    /// unsolved action goal, in the order Tamarin's `isInTrace` asks;
+    /// `null` for a node of none of them.
+    #[test]
+    fn in_trace_says_why_a_node_is_in_the_trace() {
+        use crate::constraint::system::System;
+        let node = |n: &str| LVar::new(n, LSort::Node, 0);
+        let mut sys = System::empty();
+        let rule = crate::rule::Rule::new(
+            RuleInfo::Intr(IntrRuleACInfo::Coerce),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        sys.add_node(node("n"), rule);
+        sys.set_last_atom(Some(node("l")));
+        let fa = crate::fact::proto_fact(crate::fact::Multiplicity::Linear, "A", vec![]);
+        sys.add_goal(Goal::Action(node("a"), fa.clone()));
+        sys.add_goal(Goal::Action(node("n"), fa.clone()));
+        assert_eq!(in_trace(&sys, &node("n")), json!({"node": var(&node("n"))}));
+        assert_eq!(in_trace(&sys, &node("l")), json!("last"));
+        assert_eq!(in_trace(&sys, &node("a")), json!({"action": fact(&fa)}));
+        assert_eq!(in_trace(&sys, &node("x")), Value::Null);
+    }
+
+    /// A `last` atom is encoded as `{"last": term}` and marks nothing: the
+    /// reason `last atom` is one of the initial system (`has_last_atom`),
+    /// which `--cert-force` writes anyway, as a contradiction the checker
+    /// does not have; the other reasons it does not.
+    #[test]
+    fn a_last_atom_is_a_reason_only_in_the_initial_system() {
+        let i = Term::Lit(Lit::Var(BVar::Free(LVar::new("i", LSort::Node, 0))));
+        let last = Guarded::Atom(ProtoAtom::Last(i.clone()));
+        assert_eq!(formula(&last), json!({"ato": {"last": bterm(&i)}}));
+        let neg = crate::guarded::gnot(&last);
+        assert!(has_last_atom(&neg) && has_last_atom(&last));
+        assert!(!has_last_atom(&Guarded::Atom(ProtoAtom::Less(
+            i.clone(),
+            i
+        ))));
+        assert!(is_forceable_reason(USER_LAST_REASON));
+        assert!(is_forceable_reason(
+            "contradiction NonInjectiveFactInstance"
+        ));
+        assert!(!is_forceable_reason("negated subterm atom"));
+        assert!(!is_forceable_reason("induction"));
+    }
 
     /// `from` of `eqDisj`: none on a first listing; after a `rename` that
     /// re-sorts the alternatives, the index of each in the listing before;

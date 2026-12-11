@@ -1306,7 +1306,20 @@ pub fn export_certificate_tree_in_session(
         session.lemma_and_prepared(lemma_name)?,
         &session.template_ctx.algebra,
     )?;
-    crate::constraint::solver::cert::export_proof(&ctx, sys, proof)
+    let mut exported = crate::constraint::solver::cert::export_proof(&ctx, sys, proof)?;
+    // The header's `restrictions` (of a proof by induction): each restriction
+    // with whether `formula_to_system` keeps it as a lemma of the system
+    // (a safety formula) or conjoins it into the lemma's formula.
+    let mut restrictions = Vec::new();
+    for r in session.theory.restrictions() {
+        let g = guarded_or_error(&r.formula)?;
+        restrictions.push(serde_json::json!({
+            "name": r.name,
+            "safety": crate::guarded::is_safety_formula(&g),
+        }));
+    }
+    exported.set_restrictions(serde_json::Value::Array(restrictions));
+    Ok(exported)
 }
 
 /// Replay an interactive proof skeleton against a freshly constructed lemma

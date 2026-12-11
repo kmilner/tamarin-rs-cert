@@ -667,16 +667,74 @@ def valuation_ok(d):
     if r == 'equal':
         return None if 'eq' in a and a['eq'][0] == a['eq'][1] and v is True else 'equal'
     if r == 'after':
+        if 'inTrace' in why and not in_trace_ok(why['inTrace'], why['node']):
+            return 'after inTrace'
         return None if 'last' in a and v is False and path_ok(why['path'], a['last'].get('v'), why['node']) else 'after'
+    if r in ('lastBefore', 'lastNonUnifiable'):
+        # the in-trace node: `j` of `last < j`, `i` of `i < last`
+        if 'inTrace' in why and not ('less' in a and in_trace_ok(why['inTrace'], a['less'][1 if r == 'lastBefore' else 0].get('v'))):
+            return r + ' inTrace'
+        return None if v is (r == 'lastNonUnifiable') else r
+    if r == 'lastAtomNonUnifiable':
+        return None if v is False and 'last' in a else r
     if r in ('actionGoal', 'nodeAction', 'isLast'):
         return None if v is True else r
-    if r in ('notUnifiable', 'nodesNonUnifiable', 'noUnifiableAction', 'lastAtomNonUnifiable', 'lastBefore'):
+    if r in ('notUnifiable', 'nodesNonUnifiable', 'noUnifiableAction'):
         return None if v is False else r
-    if r == 'lastNonUnifiable':
-        return None if v is True else r
     if r == 'subtermStore':
         return None if 'subterm' in a else r
     return 'rule %r' % r
+
+
+def in_trace_ok(t, node):
+    """`inTrace` of `node`: `{"node": node}`, "last" or `{"action": fact}`."""
+    if t == 'last':
+        return True
+    if isinstance(t, dict) and set(t) == {'node'}:
+        return t['node'] == node
+    return isinstance(t, dict) and set(t) == {'action'} and isinstance(t['action'], dict)
+
+
+def last_event_ok(e):
+    """None if an event of the last node (`last`, `fnegLast`,
+    `lastInjMerge`) has its shape, else what is wrong."""
+    ev = e['ev']
+    if ev == 'last':
+        return None if {'node', 'was'} <= set(e) and isinstance(e['node'], dict) else 'last shape'
+    if ev == 'fnegLast':
+        if not ({'f', 'last', 'fresh', 'new'} <= set(e) and isinstance(e['fresh'], bool)):
+            return 'fnegLast shape'
+        f = e['f']
+        if not (isinstance(f, dict) and f.get('q') == 'all' and f.get('vars') == []
+                and len(f.get('guards', [])) == 1 and 'last' in f['guards'][0]):
+            return 'fnegLast formula %r' % (f,)
+        return None if e['new'] == ([e['last']] if e['fresh'] else []) else 'fnegLast new'
+    if ev == 'lastInjMerge':
+        cands = e.get('cands')
+        if not cands or not all({'i', 'j', 'k', 'edge', 'at', 'ij'} <= set(c) for c in cands):
+            return 'lastInjMerge cands'
+        if len({key(c['k']) for c in cands}) != 1:
+            return 'lastInjMerge: not one last node'
+        for c in cands:
+            if c['edge'] is None or c['edge'][0][0] != c['i'] or c['edge'][1][0] != c['k']:
+                return 'lastInjMerge edge %r' % (c['edge'],)
+            if not (isinstance(c['at'], dict) and len(c['at']) == 1 and set(c['at']) <= {'prem', 'conc'}):
+                return 'lastInjMerge at %r' % (c['at'],)
+            if not path_ok(c['ij'], c['i'], c['j']):
+                return 'lastInjMerge ij'
+        o = e.get('ordered')
+        if o is not None:
+            ends = {key(o[0]['from']), key(o[-1]['to'])} if o else set()
+            if e.get('eqs') is not None or not any(ends == {key(c['j']), key(c['k'])} for c in cands):
+                return 'lastInjMerge ordered'
+            if not path_ok(o, o[0]['from'], o[-1]['to']):
+                return 'lastInjMerge ordered path'
+            return None
+        pairs = {(key(c['j']), key(c['k'])) for c in cands}
+        if not e.get('eqs') or {(key(a), key(b)) for a, b in e['eqs']} != pairs:
+            return 'lastInjMerge eqs'
+        return None
+    return None
 
 
 def rule_kinds(x, bad):
@@ -744,6 +802,12 @@ def check_witness(method, w):
             return 'path ends'
         if not all(step_ok(st) for st in path) or any(a['to'] != b['from'] for a, b in zip(path, path[1:])):
             return 'path steps'
+        if 'inTrace' in w and not in_trace_ok(w['inTrace'], w['after']):
+            return 'inTrace'
+        return None
+    if kind == 'NonInjectiveFactInstance':
+        if not {'i', 'j', 'k'} <= set(w) or not isinstance(w.get('lastIncompatible', False), bool):
+            return 'witness keys %s' % sorted(w)
         return None
     shapes = {
         'non-normal terms': {'node', 'place', 'term', 'subterm'},
@@ -785,6 +849,19 @@ def main():
             continue
         if '"$src"' in raw or '"$log"' in raw or '"$snap"' in raw:
             errs.append('writer reference left')
+        # a proof by induction: the header's restrictions, and each case of
+        # the root starts with its `induction` event
+        induct = d['proof'].get('method') == 'induction'
+        if induct != ('restrictions' in d):
+            errs.append('restrictions in the header %s' % ('missing' if induct else 'without induction'))
+        if not all(isinstance(r, dict) and set(r) == {'name', 'safety'} and isinstance(r['safety'], bool)
+                   for r in d.get('restrictions', [])):
+            errs.append('restrictions shape')
+        if induct:
+            for c in d['proof']['cases']:
+                L = c['proof']['log']
+                if len(L) < 2 or L[1].get('ev') != 'induction' or not c['name'].startswith(L[1].get('case', '?')):
+                    errs.append('induction case %s without its event' % c['name'])
         S = d['sources']
         if [s['id'] for s in S] != list(range(len(S))):
             errs.append('source ids')
@@ -984,6 +1061,23 @@ def main():
                             bad = valuation_ok(dv)
                             if bad:
                                 errs.append('%s: evalAtoms valuation: %s' % (where, bad))
+                if ev in ('last', 'fnegLast', 'lastInjMerge'):
+                    stats[ev] = stats.get(ev, 0) + 1
+                    bad = last_event_ok(e)
+                    if bad:
+                        errs.append('%s: %s' % (where, bad))
+                if ev == 'induction':
+                    stats['induction'] = stats.get('induction', 0) + 1
+                    pos = next(k for k, x in enumerate(L) if x is e)
+                    if pos != 1 or L[0].get('ev') != 'step' or L[0].get('id') != 0:
+                        errs.append('%s: induction event not first in the root step' % where)
+                    if e.get('case') not in ('empty_trace', 'non_empty_trace') or 'f' not in e or 'neg' not in e \
+                            or ('ih' in e) != (e.get('case') == 'non_empty_trace'):
+                        errs.append('%s: induction event shape' % where)
+                    elif e['case'] == 'empty_trace' and e['f'] not in ({'conj': []}, {'disj': []}):
+                        errs.append('%s: induction base case formula %r' % (where, e['f']))
+                if ev == 'unsupported' and e.get('what') == 'negated last or subterm atom':
+                    errs.append('%s: negated last not split from negated subterm' % where)
                 if ev == 'allInst':
                     stats['allInst'] = stats.get('allInst', 0) + 1
                     cl = e['clause']

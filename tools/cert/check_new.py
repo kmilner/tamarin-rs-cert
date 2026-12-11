@@ -39,6 +39,7 @@ PAYLOAD = {
     'requiresKU': lambda e: [e.get('vk')],
     'kdPremise': lambda e: [e.get('vl'), e.get('t')],
     'fex': lambda e: [e.get('vars')],
+    'fnegLast': lambda e: [e.get('last')] if e.get('fresh') else [],
     'source': lambda e: [[y for x, y in e.get('inst', [])]],
 }
 

@@ -1100,6 +1100,97 @@ fn insert_atom_last_sets_last_atom() {
     );
 }
 
+/// The events of a reduction's certificate log, as JSON.
+fn cert_events(r: &Reduction) -> Vec<serde_json::Value> {
+    r.sys
+        .cert_log()
+        .expect("a certificate log")
+        .events()
+        .iter()
+        .map(|e| serde_json::from_str(e).expect("an event is JSON"))
+        .collect()
+}
+
+/// Certificate export (`last`): inserting `last(i)` names the last node
+/// before it; a second `last(j)` is followed by the node equation's `eqs`.
+#[test]
+fn insert_last_writes_a_last_event_with_the_last_node_before() {
+    let Some(ctx) = ctx() else { return };
+    use crate::atom::ProtoAtom;
+    use crate::constraint::solver::cert::{var, CertLog};
+    use tamarin_term::lterm::{LSort, LVar};
+    let mut sys = System::empty();
+    sys.set_cert_log(Some(CertLog::new(None)));
+    let mut r = Reduction::new(&ctx, sys);
+    r.insert_atom(&ProtoAtom::Last(mkvar_ln("i", LSort::Node)))
+        .expect("atom insertion");
+    r.insert_atom(&ProtoAtom::Last(mkvar_ln("j", LSort::Node)))
+        .expect("atom insertion");
+    let (i, j) = (
+        LVar::new("i", LSort::Node, 0),
+        LVar::new("j", LSort::Node, 0),
+    );
+    let evs = cert_events(&r);
+    assert_eq!(
+        evs[0],
+        serde_json::json!({"ev": "last", "node": var(&i), "was": null})
+    );
+    assert_eq!(
+        evs[1],
+        serde_json::json!({"ev": "last", "node": var(&j), "was": var(&i)})
+    );
+    assert!(
+        evs[2..].iter().any(|e| e["ev"] == "eqs"),
+        "the equation j = i follows: {evs:?}"
+    );
+}
+
+/// Certificate export (`fnegLast`): `¬last(i)` without a last node draws a
+/// fresh one (`fresh`, listed in `new`) and splits on it; a second one
+/// reuses it.
+#[test]
+fn negated_last_names_the_last_node_it_splits_on() {
+    let Some(ctx) = ctx() else { return };
+    use crate::atom::ProtoAtom;
+    use crate::constraint::solver::cert::{var, CertLog};
+    use tamarin_term::lterm::LSort;
+    let neg_last = |n: &str| {
+        crate::guarded::gnot(&crate::guarded::Guarded::Atom(ProtoAtom::Last(
+            tamarin_term::vterm::var_term(tamarin_term::lterm::BVar::Free(
+                tamarin_term::lterm::LVar::new(n, LSort::Node, 0),
+            )),
+        )))
+    };
+    let mut sys = System::empty();
+    sys.set_cert_log(Some(CertLog::new(None)));
+    let mut r = Reduction::new(&ctx, sys);
+    r.insert_formula(neg_last("i")).expect("formula insertion");
+    r.insert_formula(neg_last("k")).expect("formula insertion");
+    let last = r.sys.last_atom.expect("a fresh last node");
+    let negs: Vec<_> = cert_events(&r)
+        .into_iter()
+        .filter(|e| e["ev"] == "fnegLast")
+        .collect();
+    assert_eq!(negs.len(), 2, "one event per negated last atom");
+    assert_eq!(
+        (&negs[0]["last"], &negs[0]["fresh"], &negs[0]["new"]),
+        (
+            &var(&last),
+            &serde_json::json!(true),
+            &serde_json::json!([var(&last)])
+        )
+    );
+    assert_eq!(
+        (&negs[1]["last"], &negs[1]["fresh"], &negs[1]["new"]),
+        (
+            &var(&last),
+            &serde_json::json!(false),
+            &serde_json::json!([])
+        )
+    );
+    assert_eq!(last.name, "last");
+}
+
 #[test]
 fn solve_action_with_fresh_premise_adds_fresh_supplier() {
     let Some(base) = ctx() else { return };

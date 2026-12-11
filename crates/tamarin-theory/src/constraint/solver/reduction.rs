@@ -365,6 +365,16 @@ impl<'ctx> Reduction<'ctx> {
         &mut self,
         i: crate::constraint::constraints::NodeId,
     ) -> Result<SystemOutcome, crate::prove::ProveError> {
+        // Certificate export: `last(i)` and the last node before it (the
+        // `eqs` of `i = was` follow when they differ).
+        let was = self.sys.last_atom;
+        self.sys.cert_emit(|| {
+            serde_json::json!({
+                "ev": "last",
+                "node": super::cert::var(&i),
+                "was": was.as_ref().map(super::cert::var),
+            })
+        });
         match self.sys.last_atom {
             None => {
                 // Pure ADD (last_atom None→Some): the max can only rise
@@ -1358,21 +1368,25 @@ impl<'ctx> Reduction<'ctx> {
         {
             return Ok(SystemOutcome::Linear);
         }
+        // `fnegLast` is written once its last node is known (below).
+        let mut neg_last_event = None;
         if self.sys.cert_on()
             && let Some(kind) = cert_formula_event_kind(&g)
         {
-            self.sys.cert_emit(|| {
-                let mut ev = serde_json::json!({"ev": kind, "f": super::cert::formula(&g)});
-                if kind == "unsupported" {
-                    ev["what"] = "negated last or subterm atom".into();
+            let mut ev = serde_json::json!({"ev": kind, "f": super::cert::formula(&g)});
+            if kind == "unsupported" {
+                ev["what"] = "negated subterm atom".into();
+            }
+            if let Some(serde_json::Value::Object(ground)) = ground {
+                for (k, v) in ground {
+                    ev[k] = v;
                 }
-                if let Some(serde_json::Value::Object(ground)) = ground {
-                    for (k, v) in ground {
-                        ev[k] = v;
-                    }
-                }
-                ev
-            });
+            }
+            if kind == "fnegLast" {
+                neg_last_event = Some(ev);
+            } else {
+                self.sys.cert_emit(|| ev);
+            }
         }
         // Every rule but an unmarked atom and an already-known negative
         // subterm changes the system.
@@ -1469,12 +1483,25 @@ impl<'ctx> Reduction<'ctx> {
                     // ¬last(i) ⇒ j ⋖ i ∨ i ⋖ j for the last node j, drawing
                     // `j <- freshLVar "last"` and `insertLast j` if unset.
                     ProtoAtom::Last(i) => {
+                        let fresh = self.sys.last_atom.is_none();
                         let j = self.sys.last_atom.unwrap_or_else(|| {
                             let j = self.fresh_lvar("last", tamarin_term::lterm::LSort::Node);
                             self.sys.bump_cache_lvar(&j);
                             self.sys.set_last_atom(Some(j));
                             j
                         });
+                        // Certificate export: the last node `j` of the
+                        // split `j < i ∨ i < j`, drawn here if `fresh`.
+                        if let Some(mut ev) = neg_last_event.take() {
+                            ev["last"] = super::cert::var(&j);
+                            ev["fresh"] = fresh.into();
+                            ev["new"] = if fresh {
+                                serde_json::json!([super::cert::var(&j)])
+                            } else {
+                                serde_json::json!([])
+                            };
+                            self.sys.cert_emit(|| ev);
+                        }
                         let j: crate::formula::BLNTerm =
                             tamarin_term::vterm::var_term(tamarin_term::lterm::BVar::Free(j));
                         [
@@ -4719,7 +4746,8 @@ fn cert_formula_event_kind(g: &Guarded) -> Option<&'static str> {
                 {
                     "fnegNodeEq"
                 }
-                ProtoAtom::Last(_) | ProtoAtom::Subterm(_, _) => "unsupported",
+                ProtoAtom::Last(_) => "fnegLast",
+                ProtoAtom::Subterm(_, _) => "unsupported",
                 _ => "fall",
             }
         }

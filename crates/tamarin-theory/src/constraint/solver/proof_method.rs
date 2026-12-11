@@ -293,10 +293,31 @@ pub fn exec_proof_method(
             // `process . induction`: each case replaces the formula store
             // (`setM sFormulas`, not `insertFormula`, so no goals are created
             // before simplification) and is simplified with fan-out.
+            // Certificate export: the formula of each case as `ginduct`
+            // built it, with the formula inducted over and (in the step
+            // case) the induction hypothesis apart.
+            let cert_ih = if sys.cert_on() {
+                crate::guarded::to_induction_hypothesis(&fm).ok()
+            } else {
+                None
+            };
             let mut named: Vec<(String, System)> = Vec::new();
             for (name, fm_case) in [("empty_trace", base), ("non_empty_trace", step)] {
                 let mut case_sys = sys.clone();
                 case_sys.clear_formulas();
+                case_sys.cert_emit(|| {
+                    use crate::constraint::solver::cert::formula;
+                    let mut ev = serde_json::json!({
+                        "ev": "induction",
+                        "case": name,
+                        "f": formula(&fm_case),
+                        "neg": formula(&fm),
+                    });
+                    if name == "non_empty_trace" {
+                        ev["ih"] = cert_ih.as_ref().map_or(serde_json::Value::Null, formula);
+                    }
+                    ev
+                });
                 case_sys.insert_open_formula(fm_case);
                 for s in
                     crate::constraint::solver::simplify::simplify_system_with_fanout(ctx, case_sys)?
@@ -532,5 +553,55 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(r.iter().any(|(n, _)| n == "empty_trace"));
         assert!(r.iter().any(|(n, _)| n == "non_empty_trace"));
+    }
+
+    /// Certificate export: each case's log starts with its `induction`
+    /// event, the formula `ginduct` gave the case, the formula inducted
+    /// over (`neg`) and, in the step case, the induction hypothesis.
+    #[test]
+    fn each_induction_case_starts_with_its_induction_event() {
+        let ctx = match ctx() {
+            Some(c) => c,
+            None => return,
+        };
+        use crate::atom::ProtoAtom;
+        use crate::constraint::solver::cert::{formula, CertLog};
+        use crate::fact::{proto_fact, Multiplicity};
+        use tamarin_term::lterm::{LSort, LVar};
+        use tamarin_term::vterm::var_term;
+        // Ex #i. A() @ #i
+        let i = LVar::new("i", LSort::Node, 0);
+        let fm = crate::guarded::close_guarded(
+            crate::formula::Quantifier::Ex,
+            vec![i],
+            vec![ProtoAtom::Action(
+                var_term(i),
+                proto_fact(Multiplicity::Linear, "A", vec![]),
+            )],
+            crate::guarded::Guarded::Conj(Vec::new().into()),
+        );
+        let ih = crate::guarded::to_induction_hypothesis(&fm).unwrap();
+        let mut s = System::empty();
+        s.formulas_mut().push(std::sync::Arc::new(fm.clone()));
+        s.set_cert_log(Some(CertLog::new(None)));
+        let r = exec_proof_method(&ctx, &ProofMethod::Induction, &s)
+            .unwrap()
+            .unwrap();
+        for (name, case) in &r {
+            let first = case.cert_log().unwrap().events().iter().next().unwrap();
+            let ev: serde_json::Value = serde_json::from_str(first).unwrap();
+            assert_eq!(ev["ev"], "induction");
+            assert_eq!(ev["case"], name.as_str());
+            assert_eq!(ev["neg"], formula(&fm));
+            if name == "empty_trace" {
+                // the empty trace has no action: `false`
+                assert_eq!(ev["f"], serde_json::json!({"disj": []}));
+                assert!(ev.get("ih").is_none());
+            } else {
+                assert_eq!(ev["ih"], formula(&ih));
+                let step = crate::guarded::gconj(vec![fm.clone(), ih.clone()]);
+                assert_eq!(ev["f"], formula(&step));
+            }
+        }
     }
 }

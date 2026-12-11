@@ -1591,6 +1591,28 @@ fn non_injective_fact_instances<'a>(
     Ok(())
 }
 
+/// Certificate export: whether [`non_injective_fact_instances`] finds the
+/// triple `(_, j, k)` by its second test (`j` not before `k`, `k` the last
+/// node and the rules of `j` and `k` not unifiable) rather than by the
+/// order `j < k`.
+pub(crate) fn non_injective_by_last(
+    ctxt: &ProofContext,
+    sys: &System,
+    j: &NodeId,
+    k: &NodeId,
+) -> Result<bool, crate::prove::ProveError> {
+    if sys.last_atom != Some(*k) {
+        return Ok(false);
+    }
+    let adj = sys.build_always_before_adj();
+    if crate::constraint::solver::goals::reachable_set_adj(adj.map(), j, false).contains(k) {
+        return Ok(false);
+    }
+    let rules = sys.node_rule_map();
+    crate::constraint::solver::simplify::non_unifiable_nodes(&ctxt.algebra, &rules, j, k)
+        .map_err(|error| crate::prove::ProveError::maude("last-node unification", error))
+}
+
 /// Upstream aec550a2: identify interference independently of the final-node
 /// contradiction test so simplification can merge compatible final events.
 pub(crate) fn injective_interference_candidates(
