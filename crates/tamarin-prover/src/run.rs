@@ -882,32 +882,47 @@ fn create_dir_once(dir: &std::path::Path) -> std::io::Result<()> {
     })
 }
 
-/// HS `traceLabelOptions` (Batch.hs): the fixed middle segment of an
-/// `outputTraces` label.  Batch always feeds it `defaultGraphOptions`
-/// (Graph.hs) and `defaultDotOptions` (Theory/Constraint/System/Dot.hs) — Batch.hs
-/// hard-codes both, so no CLI flag (`--no-compress` included) can move it.
-/// Every input is a compile-time constant, so the segment is derived once and
-/// reused by every label the run emits.
-fn trace_label_options() -> &'static str {
-    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    LABEL.get_or_init(|| {
-        let o = tamarin_theory::constraint::system::graph::GraphOptions::default();
-        // `show graphOptions._goSimplificationLevel` — the derived `Show`, i.e.
-        // the bare constructor name `SL0`..`SL3`.
-        let s1 = format!("{:?}", o.simplification_level);
-        let s2 = if o.show_auto_source { "AS1" } else { "AS0" };
-        let s3 = if o.clustering_similar_names {
-            "CL1"
-        } else {
-            "CL0"
-        };
-        let s4 = if o.abbreviate { "A1" } else { "A0" };
-        let s5 = if o.compress { "C1" } else { "C0" };
-        // `_doNodeStyle`: RS has no `DotOptions` type — `constraint::system::dot` renders
-        // `CompactBoringNodes` unconditionally, which is `defaultDotOptions`.
-        let s6 = "NB";
-        format!("{}-{}-{}-{}-{}-{}", s1, s2, s3, s4, s5, s6)
-    })
+/// HS `graphOptions` of Batch.hs: `defaultGraphOptions` (Graph.hs) with
+/// the level of `--graph-simplification`; level 0 also turns compression
+/// off, as in the GUI.
+fn trace_graph_options(level: u8) -> tamarin_theory::constraint::system::graph::GraphOptions {
+    use tamarin_theory::constraint::system::graph::SimplificationLevel as SL;
+    let simplification_level = match level {
+        0 => SL::SL0,
+        1 => SL::SL1,
+        3 => SL::SL3,
+        _ => SL::SL2,
+    };
+    tamarin_theory::constraint::system::graph::GraphOptions {
+        simplification_level,
+        compress: simplification_level != SL::SL0,
+        ..Default::default()
+    }
+}
+
+/// HS `traceLabelOptions` (Batch.hs): the middle segment of an
+/// `outputTraces` label, from the graph options of `--graph-simplification`
+/// and the DOT options (`FullBoringNodes` at level 0, else
+/// `CompactBoringNodes`).
+fn trace_label_options(level: u8) -> String {
+    let o = trace_graph_options(level);
+    // `show graphOptions._goSimplificationLevel` — the derived `Show`, i.e.
+    // the bare constructor name `SL0`..`SL3`.
+    let s1 = format!("{:?}", o.simplification_level);
+    let s2 = if o.show_auto_source { "AS1" } else { "AS0" };
+    let s3 = if o.clustering_similar_names {
+        "CL1"
+    } else {
+        "CL0"
+    };
+    let s4 = if o.abbreviate { "A1" } else { "A0" };
+    let s5 = if o.compress { "C1" } else { "C0" };
+    // `_doNodeStyle`.  RS has no `DotOptions` type: `constraint::system::dot`
+    // renders `CompactBoringNodes` always (`FullBoringNodes` is not ported,
+    // so `--output-dot` at level 0 still draws boring nodes compactly; the
+    // label says what HS would draw).
+    let s6 = if level == 0 { "NF" } else { "NB" };
+    format!("{}-{}-{}-{}-{}-{}", s1, s2, s3, s4, s5, s6)
 }
 
 /// HS `traceOutputLabel` (Batch.hs): the digraph id (`--output-dot`)
@@ -917,11 +932,11 @@ fn trace_label_options() -> &'static str {
 /// (Batch.hs is `++ lemma._lName ++ intercalate "-" proofPath`).
 /// HS's single-case methods use the empty case name, so the path's first
 /// element is usually `""` and a real label reads `…_<lemma>-<case1>-<case2>`.
-fn trace_output_label(theory_name: &str, lemma_name: &str, path: &[String]) -> String {
+fn trace_output_label(theory_name: &str, lemma_name: &str, path: &[String], level: u8) -> String {
     format!(
         "trace_{}_{}_{}{}",
         theory_name,
-        trace_label_options(),
+        trace_label_options(level),
         lemma_name,
         path.join("-")
     )
@@ -940,7 +955,7 @@ fn wants_trace_output(args: &Args) -> bool {
 /// lemma order, then `proofSystems`' case walk; both writers stream per graph.
 fn write_output_traces(args: &Args, traces: Vec<(String, System)>) -> Result<(), String> {
     use std::io::Write;
-    let opts = tamarin_theory::constraint::system::graph::GraphOptions::default();
+    let opts = trace_graph_options(args.graph_simplification);
     if let Some(p) = &args.trace_dot {
         // `intercalate "\n" $ map serializeDot labelledSystems`.  Each graph
         // already ends `}\n`, so the separator yields one blank line between
@@ -1088,6 +1103,11 @@ fn build_prover_session(
                 tamarin_theory::constraint::solver::search::SysRetention::DropAll
             },
             show_saturation_steps: true,
+            cert: args.cert_dir.as_ref().map(|_| {
+                tamarin_theory::constraint::solver::cert::CertSession::with_snapshots(
+                    args.cert_snapshots,
+                )
+            }),
         },
     )?)
 }
@@ -1101,6 +1121,7 @@ fn prove_theory(
     opts: &TheoryLoadOptions,
 ) -> Result<ClosedOutcome, RunError> {
     let want_traces = wants_trace_output(args);
+    let graph_level = args.graph_simplification;
     let is_target = |lemma: &tamarin_theory::theory::Lemma| {
         opts.prove_mode && lemma_matches(&opts.lemma_names, &lemma.name)
     };
@@ -1123,8 +1144,44 @@ fn prove_theory(
     let session = build_prover_session(args, st, opts, heuristic)?;
 
     let theory_name = st.theory.name.clone();
+    let cert_targets: std::collections::BTreeSet<String> = if args.cert_dir.is_some() {
+        st.theory
+            .lemmas()
+            .filter(|lemma| is_target(lemma))
+            .map(|lemma| lemma.name.clone())
+            .collect()
+    } else {
+        Default::default()
+    };
+    // Certificate export: each certificate is written when its lemma is
+    // proved, so that a run that is stopped (a time limit, memory) keeps
+    // the certificates of the lemmas it finished.
+    let cert_out = args.cert_dir.clone().map(|dir| {
+        (
+            dir,
+            session.clone(),
+            args.algebra_backend.name().to_string(),
+            args.cert_force,
+        )
+    });
     let render = move |l: &tamarin_theory::theory::Lemma, root: ProofNode| {
         let lemma_name = l.name.clone();
+        // The export replays the tree of a complete all-traces proof of a
+        // lemma proved in this run.
+        let cert_written = match &cert_out {
+            Some((dir, session, backend, force))
+                if cert_targets.contains(&l.name)
+                    && matches!(
+                        l.trace_quantifier,
+                        tamarin_theory::theory::TraceQuantifier::AllTraces,
+                    )
+                    && tamarin_theory::constraint::solver::search::proof_status(&root)
+                        == tamarin_theory::constraint::solver::search::ProofStatus::Complete =>
+            {
+                write_certificate(dir, &theory_name, &l.name, backend, *force, session, &root)
+            }
+            _ => Ok(()),
+        };
         let exists_trace = matches!(
             l.trace_quantifier,
             tamarin_theory::theory::TraceQuantifier::ExistsTrace,
@@ -1140,7 +1197,10 @@ fn prove_theory(
         if want_traces {
             for (path, sys) in tamarin_theory::constraint::solver::search::into_solved_systems(root)
             {
-                lemma_traces.push((trace_output_label(&theory_name, &lemma_name, &path), sys));
+                lemma_traces.push((
+                    trace_output_label(&theory_name, &lemma_name, &path, graph_level),
+                    sys,
+                ));
             }
         }
         let proved = tamarin_theory::pretty_theory::ProvedLemma {
@@ -1153,7 +1213,7 @@ fn prove_theory(
             proof_steps,
             exists_trace,
         };
-        (proved, result, lemma_traces)
+        (proved, result, lemma_traces, cert_written)
     };
 
     // The session joins active proofs and returns results in declaration order.
@@ -1170,7 +1230,8 @@ fn prove_theory(
         proved_lemmas: Vec::new(),
         trace_systems: Vec::new(),
     };
-    for (proved, result, traces) in lemma_results {
+    for (proved, result, traces, cert_written) in lemma_results {
+        cert_written?;
         outcome.proved_lemmas.push(proved);
         outcome.results.push(result);
         outcome.trace_systems.extend(traces);
@@ -1737,6 +1798,61 @@ fn emit_parser_error(
         ..term::Config::default()
     };
     term::emit_to_write_style(writer, &config, &files, &diagnostic)
+}
+
+/// Write the proof certificate of a proved lemma to
+/// `<dir>/<theory>.<lemma>.json`: the proof is replayed on a system that
+/// records the solver's events (`constraint::solver::cert`).  A proof
+/// outside the checker's fragment gives a file that says so; with `force`
+/// (`--cert-force`) it still has the proof when only contradictions that the
+/// checker lacks put it outside.
+fn write_certificate(
+    dir: &str,
+    theory: &str,
+    lemma: &str,
+    backend: &str,
+    force: bool,
+    session: &tamarin_theory::prove::ProverSession,
+    root: &ProofNode,
+) -> Result<(), RunError> {
+    let tree = tamarin_theory::prove::export_certificate_tree_in_session(session, lemma, root);
+    let path = std::path::Path::new(dir).join(format!("{theory}.{lemma}.json"));
+    let io = |e: std::io::Error| RunError::Regular(format!("cannot write {}: {e}", path.display()));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    // into `<file>.part`, renamed when complete: a run stopped while writing
+    // (a time limit, memory) leaves no partial certificate
+    let part = std::path::Path::new(dir).join(format!("{theory}.{lemma}.json.part"));
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&part).map_err(io)?);
+    // Written as it is made: a large certificate is not held in memory as a
+    // whole (one String of the file would double its peak).
+    let written = match session.cert_session() {
+        Some(cert_session) => tamarin_theory::constraint::solver::cert::write_certificate(
+            theory,
+            lemma,
+            backend,
+            tree,
+            cert_session,
+            force,
+            &mut w,
+        ),
+        None => Err("the prover session does not export certificates".to_string()),
+    };
+    // A proof that cannot be replayed costs its own certificate only: the
+    // file says why (nothing else has been written to it), and the other
+    // lemmas are still exported.
+    match written {
+        Ok(result) => result.map_err(io)?,
+        Err(e) => {
+            eprintln!("warning: lemma {lemma}: no certificate: {e}");
+            let text = tamarin_theory::constraint::solver::cert::error_certificate(
+                theory, lemma, backend, &e,
+            );
+            std::io::Write::write_all(&mut w, text.as_bytes()).map_err(io)?;
+        }
+    }
+    std::io::Write::flush(&mut w).map_err(io)?;
+    drop(w);
+    std::fs::rename(&part, &path).map_err(io)
 }
 
 #[cfg(test)]

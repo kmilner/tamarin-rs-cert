@@ -338,7 +338,9 @@ fn lemma_summary_line_per_proof_status() {
 // v1.13.0 oracle's `digraph` lines.
 #[test]
 fn trace_label_options_is_the_batch_constant() {
-    assert_eq!(trace_label_options(), "SL2-AS0-CL0-A1-C1-NB");
+    assert_eq!(trace_label_options(2), "SL2-AS0-CL0-A1-C1-NB");
+    // `--graph-simplification=0` (the v1.13.0 oracle's labels)
+    assert_eq!(trace_label_options(0), "SL0-AS0-CL0-A1-C0-NF");
 }
 
 // `traceOutputLabel` (Batch.hs): `"trace_" ++ thyName ++ "_" ++
@@ -350,15 +352,15 @@ fn trace_label_options_is_the_batch_constant() {
 #[test]
 fn trace_output_label_has_no_separator_before_the_path() {
     assert_eq!(
-        trace_output_label("T", "L", &[]),
+        trace_output_label("T", "L", &[], 2),
         "trace_T_SL2-AS0-CL0-A1-C1-NB_L",
     );
     assert_eq!(
-        trace_output_label("SingleRecv", "chain", &["".into(), "Send".into()]),
+        trace_output_label("SingleRecv", "chain", &["".into(), "Send".into()], 2),
         "trace_SingleRecv_SL2-AS0-CL0-A1-C1-NB_chain-Send",
     );
     assert_eq!(
-        trace_output_label("T", "L", &["".into(), "c1".into(), "c2".into()]),
+        trace_output_label("T", "L", &["".into(), "c1".into(), "c2".into()], 2),
         "trace_T_SL2-AS0-CL0-A1-C1-NB_L-c1-c2",
     );
 }

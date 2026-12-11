@@ -183,6 +183,17 @@ pub struct Args {
     pub output_dir: Option<String>,
     pub output_module: Option<String>,
     pub trace_json: Option<String>,
+    /// `--graph-simplification` (HS Batch.hs): the simplification level of
+    /// the graphs of `--output-json`/`--output-dot`, 0 to 3 (default 2).
+    pub graph_simplification: u8,
+    /// Directory for proof certificates (`--cert-dir`, or `TAMARIN_CERT_DIR`).
+    pub cert_dir: Option<String>,
+    /// `--cert-force`: also write the step log of a proof that is outside
+    /// the checker's fragment only by contradictions the checker lacks.
+    pub cert_force: bool,
+    /// `--cert-snapshots`: with the certificate, the constraint system at
+    /// each proof node and source case (debug only).
+    pub cert_snapshots: bool,
     pub trace_dot: Option<String>,
 
     /// Algebra dispatch; proved-only and native are experimental and never
@@ -431,6 +442,30 @@ struct BatchOpts {
     /// Write JSON serializations of every solved constraint system to FILE
     #[arg(long = "output-json", alias = "oj", value_name = "FILE")]
     trace_json: Option<String>,
+
+    /// Graph simplification level (0-3) for --output-dot and --output-json
+    /// (default: 2); level 0 also turns compression off
+    #[arg(long = "graph-simplification", value_name = "LEVEL",
+          value_parser = clap::value_parser!(u8).range(0..=3), default_value_t = 2)]
+    graph_simplification: u8,
+
+    /// Write a proof certificate for every all-traces lemma proved in this
+    /// run to DIR/<theory>.<lemma>.json (default: $TAMARIN_CERT_DIR)
+    #[arg(long = "cert-dir", value_name = "DIR")]
+    cert_dir: Option<String>,
+
+    /// With --cert-dir: write the whole step log also for a proof that is
+    /// outside the checker's fragment only because it closes branches by
+    /// contradictions that the checker does not have (the file says
+    /// "fragment": false and "forced": true)
+    #[arg(long = "cert-force")]
+    cert_force: bool,
+
+    /// With --cert-dir: also write the constraint system at each proof node
+    /// and at the end of each source case's precomputation (`system`; for
+    /// debugging, outside the certificate format's stability promise)
+    #[arg(long = "cert-snapshots")]
+    cert_snapshots: bool,
 
     /// Write DOT graphs of every solved constraint system to FILE
     #[arg(long = "output-dot", alias = "od", value_name = "FILE")]
@@ -748,6 +783,14 @@ pub fn parse_args(raw: &[String]) -> Result<Args, clap::Error> {
         output_dir: cli.batch.output_dir,
         output_module: cli.batch.output_module,
         trace_json: cli.batch.trace_json,
+        graph_simplification: cli.batch.graph_simplification,
+        cert_dir: cli.batch.cert_dir.or_else(|| {
+            std::env::var("TAMARIN_CERT_DIR")
+                .ok()
+                .filter(|dir| !dir.is_empty())
+        }),
+        cert_force: cli.batch.cert_force,
+        cert_snapshots: cli.batch.cert_snapshots,
         trace_dot: cli.batch.trace_dot,
         algebra_backend: match cli.tools.algebra_backend.as_deref() {
             Some(value) => value.parse().expect("clap validates algebra backend"),
