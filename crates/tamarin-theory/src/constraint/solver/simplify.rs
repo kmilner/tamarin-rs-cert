@@ -109,32 +109,7 @@ fn cert_last_inj_merge(
         crate::constraint::constraints::NodeId,
         crate::constraint::constraints::NodeId,
     )| {
-        // as `injective_interference_candidates` finds it: the first edge
-        // `i -> k` (in the edge order) out of a conclusion with an
-        // injective tag that a premise or conclusion of `j` shares, with
-        // its first term
-        let mut edges: Vec<_> = sys
-            .edges
-            .iter()
-            .filter(|e| e.src.0 == i && e.tgt.0 == k)
-            .collect();
-        edges.sort();
-        let found = edges.into_iter().find_map(|e| {
-            let fa = rules.get(&i)?.conclusions.get(e.src.1 .0)?;
-            if !ctx.is_injective_tag(&fa.tag) {
-                return None;
-            }
-            let same = |g: &crate::fact::LNFact| {
-                g.tag == fa.tag && g.terms().first() == fa.terms().first()
-            };
-            let jr = rules.get(&j)?;
-            let at = match jr.premises.iter().position(same) {
-                Some(p) => json!({"prem": p}),
-                None => json!({"conc": jr.conclusions.iter().position(same)?}),
-            };
-            Some((json!([cert::conc_pos(&e.src), cert::prem_pos(&e.tgt)]), at))
-        });
-        let (edge, at) = found.unwrap_or((Value::Null, Value::Null));
+        let (edge, at) = cert::injective_edge_at(ctx, sys, &rules, &i, &j, &k);
         json!({
             "i": cert::var(&i), "j": cert::var(&j), "k": cert::var(&k),
             "edge": edge, "at": at, "ij": cert::order_path(sys, adj, &i, &j),

@@ -375,6 +375,64 @@ fn nf_memoized(
     Ok(is_nf)
 }
 
+/// Certificate export: a redex inside a term that is not in normal form.
+/// From `t` it descends into the first argument that is not in normal form
+/// while there is one (`nf'` of Tamarin's `Term.Rewriting.Norm`), so the
+/// term it stops at has every argument (of an AC symbol: every flattened
+/// argument) in normal form; then the first rewriting rule of the
+/// signature (`rrulesForMaudeSig`) whose left side matches that term at
+/// its root modulo AC, with its variables renamed away from the term, and
+/// the matcher.  The rule is `None` if none matches.
+#[allow(clippy::type_complexity)]
+pub(crate) fn non_normal_redex(
+    ctx: &ProofContext,
+    t: &tamarin_term::lterm::LNTerm,
+) -> Result<
+    (
+        tamarin_term::lterm::LNTerm,
+        Option<(
+            tamarin_term::rewriting::RRule<tamarin_term::lterm::LNTerm>,
+            Vec<(tamarin_term::lterm::LVar, tamarin_term::lterm::LNTerm)>,
+        )>,
+    ),
+    crate::prove::ProveError,
+> {
+    use tamarin_term::term::Term;
+    let failed = |error| crate::prove::ProveError::maude("normal-form check", error);
+    let sig = ctx.algebra.maude_sig();
+    let mut memo = NfMemo::default();
+    let mut cur = t.clone();
+    loop {
+        let Term::App(_, args) = &cur else { break };
+        let mut next = None;
+        for a in args.iter() {
+            if !nf_memoized(&sig, &ctx.algebra, &mut memo, a).map_err(failed)? {
+                next = Some(a.clone());
+                break;
+            }
+        }
+        match next {
+            Some(a) => cur = a,
+            None => break,
+        }
+    }
+    for rule in sig.rrules() {
+        let (lhs, rhs) = tamarin_term::lterm::rename_avoiding((rule.lhs, rule.rhs), &cur);
+        let eq = tamarin_term::rewriting::Equal {
+            lhs: cur.clone(),
+            rhs: lhs.clone(),
+        };
+        let matches = ctx
+            .algebra
+            .match_eqs(std::slice::from_ref(&eq))
+            .map_err(|e| crate::prove::ProveError::maude("redex matching", e))?;
+        if let Some(m) = matches.into_iter().next() {
+            return Ok((cur, Some((tamarin_term::rewriting::RRule { lhs, rhs }, m))));
+        }
+    }
+    Ok((cur, None))
+}
+
 /// Short-circuiting structural walk: the moment a candidate subterm — a
 /// variable or a reducible-headed `App` (the `_` arm of
 /// `maybe_not_nf_subterms`) — fails the NF check, the system has a

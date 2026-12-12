@@ -666,9 +666,10 @@
 //! `contradiction`; the replay accepts it when the system has a
 //! contradiction, and the leaf names the first one the solver finds (the
 //! one Tamarin's `contradictorySystem` check would report first).  The
-//! checker has the kinds `cyclic`, `from formulas`, `incompatible
-//! equalities` (in Tamarin's words), `forbidden KD-fact` and `impossible
-//! chain`; a leaf of another kind also has `"unsupported": "contradiction
+//! checker has the kinds `cyclic`, `non-normal terms`, `from formulas`,
+//! `incompatible equalities` (in Tamarin's words), `forbidden KD-fact`,
+//! `impossible chain`, `non-injective facts` (`NonInjectiveFactInstance`)
+//! and `NodeAfterLast`; a leaf of another kind also has `"unsupported": "contradiction
 //! <Kind>"` (the name of the solver's `Contradiction`, e.g.
 //! `ForbiddenACConstrChain`), which is a reason of the certificate.  A
 //! branch that the precomputation of a source drops by a contradiction (a
@@ -685,10 +686,18 @@
 //! p]}` (an unsolved chain), `c`/`p` as `[node, index]`.
 //! - `cyclic`: `{"cycle": [step]}`, a cycle of the order, each step's `to`
 //!   the next one's `from`, the last one's `to` the first one's `from`.
-//! - `non-normal terms`: `{"node", "place", "term", "subterm"}`: `term`
+//! - `non-normal terms`: `{"node", "place", "term", "subterm", "rule", "matcher"}`: `term`
 //!   is the argument at `place` of the node's rule instance, `{"prem" |
 //!   "conc" | "act": fact, "arg": arg}` or `{"newVar": idx}`, and `subterm`
-//!   a subterm of it that is not in normal form.
+//!   a redex in it: Tamarin's detector finds the first subterm (below
+//!   irreducible symbols) that is not in normal form; from there the
+//!   exporter descends into the first argument not in normal form while
+//!   there is one, so every argument of `subterm` (of an AC symbol: every
+//!   flattened argument) is in normal form.  `rule` is `{"lhs", "rhs"}`,
+//!   the first rewriting rule of the signature whose left side matches
+//!   `subterm` at its root modulo AC (variables renamed away from the
+//!   term), and `matcher` the bindings `[{"v", "t"}]` with `subterm` =
+//!   `lhs` under them (modulo AC); both `null` if no rule matches.
 //! - `forbidden KD-fact`: `{"node", "conc", "term"}`: the conclusion (index)
 //!   of the node and its term.
 //! - `impossible chain`: `{"c", "p", "start", "end"}`: the unsolved chain
@@ -708,10 +717,15 @@
 //! - `NodeAfterLast`: `{"last", "after", "path": [step], "inTrace"}`, a
 //!   path of order steps from `last` to the node `after` it, and why
 //!   `after` is in the trace (`inTrace`, see "Induction and the last node").
-//! - `NonInjectiveFactInstance`: `{"i", "j", "k", "lastIncompatible"}`, the
-//!   nodes of the contradiction itself, and whether the detector found it
-//!   by its second test (`j` not before `k`, `k` the last node and the
-//!   rules of `j` and `k` not unifiable) instead of by `j < k`;
+//! - `NonInjectiveFactInstance`: `{"i", "j", "k", "lastIncompatible",
+//!   "edge", "at"}`, the nodes of the contradiction itself, whether the
+//!   detector found it by its second test (`j` not before `k`, `k` the last
+//!   node and the rules of `j` and `k` not unifiable) instead of by `j <
+//!   k`, the edge `[[i, c], [k, p]]` that carries the injective fact and
+//!   the place `{"prem" | "conc": idx}` of `j`'s fact with the same tag and
+//!   first term (as the detector finds them: the first such edge in the
+//!   edge order, the first such premise, else conclusion; the same shapes
+//!   as a `lastInjMerge` candidate);
 //!   `SuperfluousLearn`: `{"term", "node"}`.
 //! - `SubtermCyclic`: always `null` (the subterm store records only that it
 //!   is false).
@@ -971,7 +985,7 @@ use tamarin_term::term::Term;
 use tamarin_term::vterm::Lit;
 
 use crate::atom::{Atom, ProtoAtom};
-use crate::constraint::constraints::{Goal, NodeConc, NodePrem, Reason};
+use crate::constraint::constraints::{Goal, NodeConc, NodeId, NodePrem, Reason};
 use crate::fact::{fact_tag_name, Fact, LNFact};
 use crate::formula::BLNTerm;
 use crate::guarded::Guarded;
@@ -2655,6 +2669,8 @@ fn unsupported_contradiction(
             | Contradiction::IncompatibleEqs
             | Contradiction::ForbiddenKD
             | Contradiction::ImpossibleChain
+            | Contradiction::NonNormalTerms
+            | Contradiction::NonInjectiveFactInstance(..)
             | Contradiction::NodeAfterLast(..),
         ) => None,
         Some(other) => {
@@ -2981,6 +2997,43 @@ pub(crate) fn union_known(
     Value::Array(out)
 }
 
+/// The edge and the place of `j`'s fact of an injective-fact triple
+/// `(i, j, k)`, as Tamarin's `nonInjectiveFactInstances` finds them: the
+/// first edge `i -> k` (in the edge order) out of a conclusion with an
+/// injective tag that a premise or conclusion of `j` shares, with its first
+/// term (`[[i, c], [k, p]]`), and the first such premise of `j`, else
+/// conclusion (`{"prem": idx}` or `{"conc": idx}`); both `null` if none.
+pub(crate) fn injective_edge_at(
+    ctx: &crate::constraint::solver::context::ProofContext,
+    sys: &crate::constraint::system::System,
+    rules: &crate::constraint::system::NodeRuleMap<'_>,
+    i: &NodeId,
+    j: &NodeId,
+    k: &NodeId,
+) -> (Value, Value) {
+    let mut edges: Vec<_> = sys
+        .edges
+        .iter()
+        .filter(|e| e.src.0 == *i && e.tgt.0 == *k)
+        .collect();
+    edges.sort();
+    let found = edges.into_iter().find_map(|e| {
+        let fa = rules.get(i)?.conclusions.get(e.src.1 .0)?;
+        if !ctx.is_injective_tag(&fa.tag) {
+            return None;
+        }
+        let same =
+            |g: &crate::fact::LNFact| g.tag == fa.tag && g.terms().first() == fa.terms().first();
+        let jr = rules.get(j)?;
+        let at = match jr.premises.iter().position(same) {
+            Some(p) => json!({"prem": p}),
+            None => json!({"conc": jr.conclusions.iter().position(same)?}),
+        };
+        Some((json!([conc_pos(&e.src), prem_pos(&e.tgt)]), at))
+    });
+    found.unwrap_or((Value::Null, Value::Null))
+}
+
 /// An atom over terms (the system's atoms, as the valuation reads them).
 pub fn atom_ln(a: &Atom<LNTerm>) -> Value {
     match a {
@@ -3046,8 +3099,10 @@ pub fn contradiction_witness(
             // rules of `j` and `k` not unifiable) is the one that holds
             let last_incompatible =
                 crate::constraint::solver::contradictions::non_injective_by_last(ctx, sys, j, k)?;
+            let (edge, at) = injective_edge_at(ctx, sys, &sys.node_rule_map(), i, j, k);
             return Ok(json!({
                 "i": var(i), "j": var(j), "k": var(k), "lastIncompatible": last_incompatible,
+                "edge": edge, "at": at,
             }));
         }
         Contradiction::SuperfluousLearn(t, i) => {
@@ -3068,7 +3123,19 @@ pub fn contradiction_witness(
             subterm,
         }) => {
             let place = term_place(&place);
-            json!({"node": var(&node), "place": place, "term": term(&t), "subterm": term(&subterm)})
+            let (redex, rule) =
+                crate::constraint::solver::contradictions::non_normal_redex(ctx, &subterm)?;
+            let (rule, matcher) = match rule {
+                Some((r, m)) => (
+                    json!({"lhs": term(&r.lhs), "rhs": term(&r.rhs)}),
+                    bindings(m.iter().map(|(v, t)| (v, t))),
+                ),
+                None => (Value::Null, Value::Null),
+            };
+            json!({
+                "node": var(&node), "place": place, "term": term(&t), "subterm": term(&redex),
+                "rule": rule, "matcher": matcher,
+            })
         }
         Some(Witness::ForbiddenKd {
             node,

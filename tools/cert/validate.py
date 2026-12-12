@@ -847,11 +847,23 @@ def check_witness(method, w):
             return 'inTrace'
         return None
     if kind == 'NonInjectiveFactInstance':
-        if not {'i', 'j', 'k'} <= set(w) or not isinstance(w.get('lastIncompatible', False), bool):
+        if set(w) != {'i', 'j', 'k', 'lastIncompatible', 'edge', 'at'} \
+                or not isinstance(w['lastIncompatible'], bool):
             return 'witness keys %s' % sorted(w)
+        e, at = w['edge'], w['at']
+        if (e is None) != (at is None):
+            return 'edge and at'
+        if e is not None:
+            if not (isinstance(e, list) and len(e) == 2 and all(isinstance(x, list) and len(x) == 2 for x in e)):
+                return 'malformed edge'
+            if e[0][0] != w['i'] or e[1][0] != w['k']:
+                return 'edge is not from i to k'
+            if not (isinstance(at, dict) and len(at) == 1 and set(at) <= {'prem', 'conc'}
+                    and isinstance(next(iter(at.values())), int)):
+                return 'malformed at'
         return None
     shapes = {
-        'non-normal terms': {'node', 'place', 'term', 'subterm'},
+        'non-normal terms': {'node', 'place', 'term', 'subterm', 'rule', 'matcher'},
         'forbidden KD-fact': {'node', 'conc', 'term'},
         'impossible chain': {'c', 'p', 'start', 'end'},
         'ForbiddenChain': {'c', 'p', 'start', 'ku'},
@@ -866,13 +878,30 @@ def check_witness(method, w):
         return None
     if set(w) != want:
         return 'witness keys %s' % sorted(w)
-    if kind == 'non-normal terms' and not place_ok(w['place']):
-        return 'place'
+    if kind == 'non-normal terms':
+        if not place_ok(w['place']):
+            return 'place'
+        if not is_subterm(w['subterm'], w['term']):
+            return 'subterm is not a subterm of term'
+        r, m = w['rule'], w['matcher']
+        if (r is None) != (m is None):
+            return 'rule and matcher'
+        if r is not None and (not isinstance(r, dict) or set(r) != {'lhs', 'rhs'}
+                              or not isinstance(m, list)
+                              or not all(isinstance(b, dict) and set(b) == {'v', 't'} for b in m)):
+            return 'malformed rule or matcher'
     if kind == 'from formulas':
         ins = w['inserted']
         if not (isinstance(ins, dict) and ins.get('ev') == 'fdisj'):
             return 'inserted is not an fdisj'
     return None
+
+
+def is_subterm(s, t):
+    """Whether `s` is `t` or a subterm of it (syntactically)."""
+    if s == t:
+        return True
+    return isinstance(t, dict) and any(is_subterm(s, a) for a in t.get('a') or [])
 
 
 def main():
