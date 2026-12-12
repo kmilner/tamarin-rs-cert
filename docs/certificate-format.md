@@ -1248,7 +1248,10 @@ A leaf, and a pruned entry with `why` = `system`, carry three fields:
 - `witness`: as listed below.
 - `unsupported`: `"contradiction <Kind>"`, present for a kind the checker
   does not have. `<Kind>` is the constructor name of Tamarin's
-  `Contradiction` (HS: `S/Contradictions.hs`).
+  `Contradiction` (HS: `S/Contradictions.hs`). For `ForbiddenExp` the field
+  is absent only when the node concludes a power `KD(g^c)` and the witness's
+  `known` list is empty; a bare conclusion `KD(g)`, a base variable known by
+  an earlier `KU`, or missing evidence keeps the field.
 
 HS: `S/Contradictions.hs` `contradictions`. RS: `s/contradictions.rs`
 `first_contradiction`, `witness`; `s/cert.rs` `contradiction_witness`,

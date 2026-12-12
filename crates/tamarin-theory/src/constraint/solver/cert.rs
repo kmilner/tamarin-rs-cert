@@ -2179,8 +2179,9 @@ pub fn contradiction_fields(
     sys: &crate::constraint::system::System,
     kind: Option<&crate::constraint::solver::contradictions::Contradiction>,
 ) -> Result<Vec<(&'static str, Value)>, crate::prove::ProveError> {
-    let mut out = contradiction_method_fields(kind);
-    out.push(("witness", contradiction_witness(ctx, sys, kind)?));
+    let (witness, unsupported) = contradiction_evidence(ctx, sys, kind)?;
+    let mut out = contradiction_method_fields(kind, unsupported);
+    out.push(("witness", witness));
     Ok(out)
 }
 
@@ -2482,29 +2483,49 @@ pub(crate) fn union_known(
     Value::Array(out)
 }
 
+/// The witness and fragment decision must use the same conclusion. In
+/// particular, `KD(g)` can have an empty `known` list too, but the checker
+/// only closes a node concluding `KD(g^c)`.
+fn forbidden_exp_evidence(
+    sys: &crate::constraint::system::System,
+    i: &NodeId,
+) -> (Value, Option<String>) {
+    use crate::constraint::solver::contradictions::Contradiction;
+    let unsupported = || unsupported_contradiction(Some(&Contradiction::ForbiddenExp));
+    let Some(conc) = sys
+        .node_rule_safe(i)
+        .and_then(|r| r.conclusions.first())
+        .and_then(|f| f.terms().first())
+    else {
+        return (json!({"node": var(i), "known": null}), unsupported());
+    };
+    let (base, power) = match conc {
+        Term::App(FunSym::NoEq(s), args) if s.is_exp_sym() && args.len() == 2 => (&args[0], true),
+        _ => (conc, false),
+    };
+    let known = forbidden_exp_known(sys, i, base);
+    let reason = if power && known.is_empty() {
+        None
+    } else {
+        unsupported()
+    };
+    (json!({"node": var(i), "known": known}), reason)
+}
+
 /// `known` of a `ForbiddenExp` witness at the `d_exp` node `i`: for each
 /// message variable of the base `g` of its conclusion `KD(g^c)` (or
 /// `KD(g)`), in the order of `frees`, `{"v", "node", "path"}`: the first node
 /// (in Tamarin's `allKUActions` order) with the action `KU(v)` and an order
 /// path from it to `i` (Tamarin's `alwaysBefore`); both `null` if none.
-pub(crate) fn forbidden_exp_known(sys: &crate::constraint::system::System, i: &NodeId) -> Value {
-    let Some(conc) = sys
-        .nodes
-        .iter()
-        .find(|(id, _)| id == i)
-        .and_then(|(_, r)| r.conclusions.first())
-        .and_then(|f| f.terms().first().cloned())
-    else {
-        return Value::Null;
-    };
-    let base = match &conc {
-        Term::App(FunSym::NoEq(s), args) if s.is_exp_sym() && args.len() == 2 => args[0].clone(),
-        _ => conc.clone(),
-    };
+fn forbidden_exp_known(
+    sys: &crate::constraint::system::System,
+    i: &NodeId,
+    base: &LNTerm,
+) -> Vec<Value> {
     let adj = sys.build_always_before_adj();
     let kus = sys.all_ku_actions();
     let mut out = Vec::new();
-    for v in tamarin_term::lterm::frees(&base) {
+    for v in tamarin_term::lterm::frees(base) {
         let vt: LNTerm = Term::Lit(Lit::Var(v));
         if !tamarin_term::lterm::is_msg_var(&vt) {
             continue;
@@ -2525,7 +2546,7 @@ pub(crate) fn forbidden_exp_known(sys: &crate::constraint::system::System, i: &N
             None => json!({"v": var(&v), "node": null, "path": null}),
         });
     }
-    Value::Array(out)
+    out
 }
 
 /// The edge and the place of `j`'s fact of an injective-fact triple
@@ -2614,16 +2635,27 @@ pub fn contradiction_witness(
     sys: &crate::constraint::system::System,
     kind: Option<&crate::constraint::solver::contradictions::Contradiction>,
 ) -> Result<Value, crate::prove::ProveError> {
+    Ok(contradiction_evidence(ctx, sys, kind)?.0)
+}
+
+/// The witness and, for an unsupported contradiction, the certificate reason.
+fn contradiction_evidence(
+    ctx: &crate::constraint::solver::context::ProofContext,
+    sys: &crate::constraint::system::System,
+    kind: Option<&crate::constraint::solver::contradictions::Contradiction>,
+) -> Result<(Value, Option<String>), crate::prove::ProveError> {
     use crate::constraint::solver::contradictions::{Contradiction, Witness};
     let Some(kind) = kind else {
-        return Ok(Value::Null);
+        return Ok((Value::Null, None));
     };
+    let evidence = |witness| Ok((witness, unsupported_contradiction(Some(kind))));
     match kind {
         Contradiction::FormulasFalse => {
-            return Ok(sys
-                .cert_log()
-                .and_then(|l| l.false_formula().cloned())
-                .unwrap_or(Value::Null));
+            return evidence(
+                sys.cert_log()
+                    .and_then(|l| l.false_formula().cloned())
+                    .unwrap_or(Value::Null),
+            );
         }
         Contradiction::NonInjectiveFactInstance(i, j, k) => {
             // whether the detector's other test (`k` the last node, the
@@ -2631,18 +2663,18 @@ pub fn contradiction_witness(
             let last_incompatible =
                 crate::constraint::solver::contradictions::non_injective_by_last(ctx, sys, j, k)?;
             let (edge, at) = injective_edge_at(ctx, sys, &sys.node_rule_map(), i, j, k);
-            return Ok(json!({
+            return evidence(json!({
                 "i": var(i), "j": var(j), "k": var(k), "lastIncompatible": last_incompatible,
                 "edge": edge, "at": at,
             }));
         }
         Contradiction::SuperfluousLearn(t, i) => {
-            return Ok(json!({"term": term(t), "node": var(i)}));
+            return evidence(json!({"term": term(t), "node": var(i)}));
         }
         _ => {}
     }
     let found = crate::constraint::solver::contradictions::witness(ctx, sys, kind)?;
-    Ok(match found {
+    let witness = match found {
         None => Value::Null,
         Some(Witness::Cycle(steps)) => {
             json!({"cycle": steps.iter().map(|s| order_step(sys, s)).collect::<Vec<_>>()})
@@ -2683,7 +2715,7 @@ pub fn contradiction_witness(
             "c": conc_pos(&c), "p": prem_pos(&p), "start": term(&start), "ku": var(&ku),
         }),
         Some(Witness::Node(n)) if matches!(kind, Contradiction::ForbiddenExp) => {
-            json!({"node": var(&n), "known": forbidden_exp_known(sys, &n)})
+            return Ok(forbidden_exp_evidence(sys, &n));
         }
         Some(Witness::Node(n)) => json!({"node": var(&n)}),
         Some(Witness::Nodes(ns)) => json!({"nodes": ns.iter().map(var).collect::<Vec<_>>()}),
@@ -2694,12 +2726,14 @@ pub fn contradiction_witness(
             "path": path.iter().map(|s| order_step(sys, s)).collect::<Vec<_>>(),
             "inTrace": in_trace(sys, &after),
         }),
-    })
+    };
+    evidence(witness)
 }
 
 /// `method` and `unsupported` of a contradiction.
 fn contradiction_method_fields(
     kind: Option<&crate::constraint::solver::contradictions::Contradiction>,
+    unsupported: Option<String>,
 ) -> Vec<(&'static str, Value)> {
     use crate::constraint::solver::proof_method::{ProofMethod, Result as MethodResult};
     let method = ProofMethod::Finished(MethodResult::Contradictory(kind.cloned()));
@@ -2707,7 +2741,7 @@ fn contradiction_method_fields(
         "method",
         json!(crate::pretty_theory::pretty_proof_method_doc(&method).render()),
     )];
-    if let Some(unsupported) = unsupported_contradiction(kind) {
+    if let Some(unsupported) = unsupported {
         out.push(("unsupported", json!(unsupported)));
     }
     out
@@ -3265,6 +3299,78 @@ fn certificate_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_exp_requires_a_power_without_known_base_variables() {
+        use crate::constraint::constraints::LessAtom;
+        use crate::constraint::solver::{context::ProofContext, contradictions::Contradiction};
+        use crate::constraint::system::System;
+        use crate::fact::{kd_fact, ku_fact};
+        use crate::rule::Rule;
+        use tamarin_term::algebra_session::AlgebraSession;
+        use tamarin_term::builtin::{exp, inv, msg_var, mult, pub_var};
+        let Some(mp) = tamarin_test_support::require_maude_path() else {
+            return;
+        };
+        let h = AlgebraSession::start(&mp, tamarin_term::maude_sig::dh_maude_sig()).unwrap();
+        let ctx = ProofContext::new(h, vec![]);
+        let i = LVar::new("i", LSort::Node, 0);
+        let j = LVar::new("j", LSort::Node, 0);
+        let x = msg_var("x", 0);
+        let y = msg_var("y", 0);
+        let g = pub_var("g", 0);
+        let z = msg_var("z", 0);
+        // The cancellation rows of d_exp, with or without a factor left.
+        let fields = |base: LNTerm, power: bool| {
+            let (ku, conc) = if power {
+                (
+                    mult(y.clone(), inv(z.clone())),
+                    exp(base.clone(), y.clone()),
+                )
+            } else {
+                (inv(z.clone()), base.clone())
+            };
+            let mut sys = System::empty();
+            sys.add_node(
+                j,
+                Rule::new(
+                    RuleInfo::Intr(IntrRuleACInfo::Coerce),
+                    vec![],
+                    vec![],
+                    vec![ku_fact(x.clone())],
+                ),
+            );
+            sys.add_less(LessAtom::new(j, i, Reason::Adversary));
+            sys.add_node(
+                i,
+                Rule::new(
+                    RuleInfo::Intr(IntrRuleACInfo::DestrRule {
+                        name: b"_exp".to_vec(),
+                        remaining_applications: 0,
+                        rhs_is_proper_subterm: false,
+                        rhs_is_constant: false,
+                        funs: vec![],
+                    }),
+                    vec![kd_fact(exp(base, z.clone())), ku_fact(ku)],
+                    vec![kd_fact(conc)],
+                    vec![],
+                ),
+            );
+            contradiction_fields(&ctx, &sys, Some(&Contradiction::ForbiddenExp))
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        let power = fields(g.clone(), true);
+        assert_eq!(power["witness"], json!({"node": var(&i), "known": []}));
+        assert!(!power.contains_key("unsupported"));
+        let bare = fields(g, false);
+        assert_eq!(bare["witness"], power["witness"]);
+        assert_eq!(bare["unsupported"], "contradiction ForbiddenExp");
+        let known = fields(x.clone(), true);
+        assert_eq!(known["witness"]["known"][0]["node"], var(&j));
+        assert_eq!(known["unsupported"], "contradiction ForbiddenExp");
+    }
 
     /// `inTrace`: a node of the graph, the last node, or the time of an
     /// unsolved action goal, in the order Tamarin's `isInTrace` asks;

@@ -799,11 +799,18 @@ def step_ok(st):
     return True
 
 
-def check_witness(method, w):
+def check_witness(method, w, unsupported=None):
     """None if `w` fits `method`, else what is wrong."""
     kind = method.split('/*')[-1].split('*/')[0].strip() if '/*' in method else ''
     if w is None:
         return None if kind in ('', 'SubtermCyclic', 'from formulas') else 'null witness'
+    if kind == 'non-normal exponentiation rule instance':
+        # The printed method has this name. Older forced exports can have
+        # just the node. A bare KD(g) also has an empty known list in some
+        # cases, so only the exporter, with the system, can test the power.
+        if unsupported == 'contradiction ForbiddenExp' and set(w) == {'node'}:
+            return None
+        kind = 'ForbiddenExp'
     if kind == 'cyclic':
         cyc = w.get('cycle') or []
         if not cyc or not all(step_ok(st) for st in cyc):
@@ -853,6 +860,11 @@ def check_witness(method, w):
         return None
     if set(w) != want:
         return 'witness keys %s' % sorted(w)
+    if kind == 'ForbiddenExp':
+        if not isinstance(w['known'], list):
+            return 'known is not a list'
+        if w['known'] and unsupported != 'contradiction ForbiddenExp':
+            return 'known base variables without a ForbiddenExp exclusion'
     if kind == 'non-normal terms':
         if not place_ok(w['place']):
             return 'place'
@@ -1125,7 +1137,7 @@ def main():
                 stats['null witnesses'] += 1
                 kind = q['method']
                 nulls[kind] = nulls.get(kind, 0) + 1
-            bad = check_witness(q['method'], q['witness'])
+            bad = check_witness(q['method'], q['witness'], q.get('unsupported'))
             if bad:
                 errs.append('%s: witness of %s: %s' % (where, q['method'], bad))
 
