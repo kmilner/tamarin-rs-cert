@@ -1709,15 +1709,7 @@ impl LogTable {
         }
         let seq: Vec<Event> = events.iter().skip(skip).cloned().collect();
         let k = self.seqs.len();
-        let head = seq.first().and_then(|first| {
-            let &(b, from) = self.at.get(&event_addr(first))?;
-            let n = seq
-                .iter()
-                .zip(&self.seqs[b][from..])
-                .take_while(|(x, y)| Arc::ptr_eq(x, y))
-                .count();
-            Some((b, from, n))
-        });
+        let head = self.longest_shared(&seq);
         let shared = head.map_or(0, |(_, _, n)| n);
         for (i, e) in seq.iter().enumerate().skip(shared) {
             self.at.entry(event_addr(e)).or_insert((k, i));
@@ -1726,6 +1718,38 @@ impl LogTable {
         self.heads.push(head);
         self.by_id.insert(key, k);
         k
+    }
+
+    /// The range `(base, from, n)` of an earlier log that `seq` starts with,
+    /// as long as there is one.  The log where the first event is first
+    /// written can share only the beginning: two branches that part after
+    /// a branch that parted from it share more with that branch, which
+    /// holds the next event.  So when the shared events end, the range
+    /// moves to the log where the next event is first written, if the
+    /// events before it there are the same.
+    fn longest_shared(&self, seq: &[Event]) -> Option<(usize, usize, usize)> {
+        let &(mut b, mut from) = self.at.get(&event_addr(seq.first()?))?;
+        let mut n = 0;
+        loop {
+            n += seq[n..]
+                .iter()
+                .zip(&self.seqs[b][from + n..])
+                .take_while(|(x, y)| Arc::ptr_eq(x, y))
+                .count();
+            let Some(&(b2, i2)) = seq.get(n).and_then(|e| self.at.get(&event_addr(e))) else {
+                break;
+            };
+            if i2 < n
+                || !seq[..n]
+                    .iter()
+                    .zip(&self.seqs[b2][i2 - n..i2])
+                    .all(|(x, y)| Arc::ptr_eq(x, y))
+            {
+                break;
+            }
+            (b, from) = (b2, i2 - n);
+        }
+        Some((b, from, n))
     }
 
     /// The references to sources in the events of the logs, in order.
@@ -3586,6 +3610,32 @@ mod tests {
             pruned_entry(&pruned[0], true, &mut table),
             json!({"why": "system", "method": "contradiction /* cyclic */",
                    "phase": "precompute", "log": 0})
+        );
+    }
+
+    #[test]
+    fn a_log_shares_with_the_branch_it_parted_from_last() {
+        let mut log = CertLog::new(None);
+        log.push(json!({"ev": "step", "id": 0}));
+        let mut a = log.clone();
+        a.push(json!({"ev": "a"}));
+        log.push(json!({"ev": "b"}));
+        let mut b = log.clone();
+        b.push(json!({"ev": "c"}));
+        log.push(json!({"ev": "d"}));
+        let mut table = LogTable::default();
+        table.add(a.events(), 0);
+        table.add(b.events(), 0);
+        table.add(log.events(), 0);
+        // the third log parts from the first after one event, from the
+        // second after two: it shares the two
+        assert_eq!(
+            written(&table),
+            json!([
+                {"ev": [{"ev": "step", "id": 0}, {"ev": "a"}]},
+                {"base": 0, "from": 0, "n": 1, "ev": [{"ev": "b"}, {"ev": "c"}]},
+                {"base": 1, "from": 0, "n": 2, "ev": [{"ev": "d"}]}
+            ])
         );
     }
 

@@ -201,9 +201,12 @@ log = {"ev": [event]}
   index.
 - Sharing is optional for exporters; a consumer MUST resolve it.
 - A consumer MUST NOT draw any meaning from which logs share events.
-- RS: `s/cert.rs` `LogTable`. The reference implementation shares a prefix
-  by the identity of the in-memory events, which is an artifact of how it
-  copies systems.
+- RS: `s/cert.rs` `LogTable`. The reference implementation shares the
+  longest prefix it finds by the identity of the in-memory events (a copied
+  system shares its log's events): it starts in the log where the first
+  event was first written and, where the shared events end, moves on to
+  the log where the next event was first written, if the events before it
+  there are the same (`LogTable::longest_shared`).
 
 Some logs continue an earlier log:
 
