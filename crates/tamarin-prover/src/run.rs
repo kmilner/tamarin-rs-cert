@@ -1801,7 +1801,8 @@ fn emit_parser_error(
 }
 
 /// Write the proof certificate of a proved lemma to
-/// `<dir>/<theory>.<lemma>.json`: the proof is replayed on a system that
+/// `<dir>/<theory>.<lemma>.json`, and the rules and sources it refers to to
+/// the theory file `<dir>/<theory>.theory.jsonl`: the proof is replayed on a system that
 /// records the solver's events (`constraint::solver::cert`).  A proof
 /// outside the checker's fragment gives a file that says so; with `force`
 /// (`--cert-force`) it still has the proof when only contradictions that the
@@ -1833,6 +1834,7 @@ fn write_certificate(
             tree,
             cert_session,
             force,
+            std::path::Path::new(dir),
             &mut w,
         ),
         None => Err("the prover session does not export certificates".to_string()),

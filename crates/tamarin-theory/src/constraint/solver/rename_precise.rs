@@ -87,9 +87,9 @@ fn rename_precise_system_with(sys: &mut System, fact_skip: bool) {
     if sys.cert_on() {
         // The substitution that the step leaves in the equation store, then
         // the renaming: the end of a proof step in the certificate log.
-        let store_subst = super::cert::subst(&sys.eq_store().subst);
+        let store_subst = sys.eq_store().subst.clone();
         if let Some(log) = sys.cert_log_mut() {
-            log.subst_applied(store_subst, true);
+            log.subst_applied(&store_subst, true);
         }
         let mut map: Vec<(LVar, LVar)> = bindings.iter().collect();
         map.sort();

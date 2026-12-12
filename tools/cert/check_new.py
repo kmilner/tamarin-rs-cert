@@ -109,6 +109,10 @@ def check(L, seen, where, res, end_of_step=True):
             elif e.get('ev') in ('eqs', 'split'):
                 used = set()
                 deep([e.get('eqs'), e.get('posed')], used)
+            elif e.get('ev') == 'subst':
+                # `del` names the variables that leave the domain
+                used = set()
+                deep([e.get('s'), e.get('add')], used)
             elif e.get('ev') in ('eqSimp', 'eqDisj', 'node'):
                 used = set()
                 deep([e.get('factor'), e.get('inst'), e.get('id')], used)

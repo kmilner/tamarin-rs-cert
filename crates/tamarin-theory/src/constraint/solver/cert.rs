@@ -1,5 +1,6 @@
 //! Proof-certificate export: the log of solver events that a constraint
-//! system carries while a found proof is replayed for export.
+//! system carries while a found proof is replayed for export, and the
+//! writer of the certificate files.
 //!
 //! The log is `None` on every system unless an export is running, so the
 //! prover's behaviour without the option is unchanged.  It takes no part in
@@ -7,989 +8,32 @@
 //! values in the names the system had when they were recorded; the renaming
 //! at the end of a proof step is itself an event (`rename`).
 //!
-//! The format is the one the Lean checker's certificate builder reads
-//! (`TamarinDyLean/Cert/Builder.lean`): see the encoders below.
+//! # Format
 //!
-//! # The file (format version 5)
+//! The files are certificate format version 6, specified in
+//! `docs/certificate-format.md` (at the root of this repository), which is
+//! the reference for every event, record and witness this module and the
+//! solver write; it cites, for each, the Tamarin (Haskell) function whose
+//! step it records and the function here that writes it.  In short:
 //!
-//! `{"version": 5, "backend", "theory", "lemma", "rules", "sources":
-//! [source], "proof": node, "prunedOther": [pruned]}`.  `rules` is
-//! `{"protocol", "construct", "destruct"}`: the theory's rules as the solver
-//! uses them, each a list of rules as in `node` (`rule`) in the solver's
-//! order: Tamarin's `crProtocol` (the intruder rules that neither
-//! construct nor destruct, then the protocol rules), `crConstruct` (the
-//! construction rules and `coerce`) and `crDestruct` (the destruction
-//! rules).  A premise goal draws its candidates from
-//! `protocol` and `construct`, an action at a new node from the rules of
-//! all three with an action, and a chain extension from `destruct`.  A
-//! proof by induction also has `restrictions` (see "Induction and the last
-//! node").  For a proof outside the
-//! checker's fragment the file has `"fragment": false` and `reasons` (a
-//! sorted list of what is outside) instead of `sources`, `proof` and
-//! `prunedOther` (but see "Forced export"); for a proof that could not be
-//! replayed, `error`.
+//! - a lemma file `<Theory>.<lemma>.json`: `{"version": 6, "backend",
+//!   "theory", "lemma", "theoryFile", "rules", "sources", "logs", "proof",
+//!   "prunedOther"}` (or `"fragment": false` and `reasons`), where `rules`
+//!   and `sources` are digests of records of the theory file and every
+//!   `log` is an index into `logs`;
+//! - a theory file `<Theory>.theory.jsonl` shared by the theory's lemma
+//!   files: a header `{"theory", "version": 6}`, then records
+//!   `{"digest": "sha256:..", "rules": ..}` / `{"digest", "source": ..}`,
+//!   each digest the SHA-256 of the record's text as written
+//!   ([`store_theory_records`]);
+//! - logs as a tree (a log may start with a range of an earlier one,
+//!   [`LogTable`]); `subst` events as changes of the domain of the equation
+//!   store's substitution ([`CertLog::subst_applied`]); fields no consumer
+//!   needs are not written ([`shape`]).
 //!
-//! A proof node is `{"method", "goal", "srcId", "log", "cases": [{"name",
-//! "proof"}], "pruned": [pruned]}`: `method` as Tamarin prints it, `goal` the
-//! goal that the method solves (`null` for other methods), `srcId` the source
-//! (its `id` in `sources`) that the solver selected for the goal and applied
-//! in the node's step, `null` if the step applied none, `log` the events of
-//! the parent's step that lead to this case (empty at the root), `cases` in
-//! the order of their names, and `pruned` the branches of the node's own
-//! step that the solver dropped.  A node whose step applied a source with
-//! cases that do not fit the goal also has `prunedOther`: the indices of
-//! those cases' entries in the file's `prunedOther` (sorted; an entry can
-//! be named by several nodes).  The log of a step starts with `{"ev":
-//! "step", "id"}` and continues the logs of the steps above it.  A leaf
-//! (a node whose method ends the proof) has no `srcId`.
-//!
-//! Stale goals.  When two nodes get the same id (`nodeMerge`), the solver
-//! keeps the rule instance of one and poses the equations between the two
-//! instances; when they have several unifiers it leaves them to a split
-//! (`eqs` with `later`).  The premise goals of both instances stay open
-//! until that split is solved, so a step may solve a premise goal of the
-//! instance that was not kept: a goal whose fact is not the node's premise
-//! (it equals it in every solution of the pending equations).  Such a node
-//! has `staleGoal`: `{"nodeFact", "merge"}`, `nodeFact` the premise of the
-//! node (as the system holds it at the node), and `merge` the last merge of
-//! the node that left its equations to a split, `{"ids", "disj",
-//! "pending"}`: the ids of the `nodeMerge` event, the id of the disjunction
-//! (the `later` of the `eqs` event after it), and whether that disjunction
-//! is still pending; `merge` is `null` if the log the node continues has
-//! no such merge (one made in a source's derivation).  Haskell Tamarin
-//! behaves the same way.
-//!
-//! # Sources
-//!
-//! Tamarin precomputes a source for each of a list of generic goals (the
-//! first premise of each protocol fact, and the `KU` actions of a fresh
-//! variable and of each function symbol): a case distinction over the ways
-//! of solving the goal, computed once and applied to every goal it matches.
-//! `sources` lists each source that the file refers to once:
-//! `{"id", "goal", "refined", "cases": [{"id", "log"}], "pruned": [pruned]}`.
-//! - `id`: its number in this file, 0, 1, .. in a fixed order: the sources
-//!   that the proof refers to, in the order of first reference as the file
-//!   is written; then the other sources it applies (those of `prunedOther`,
-//!   and those with no case that fits the goal); then those that the cases
-//!   and `pruned` entries of the sources listed so far refer to.
-//! - `goal`: the generic goal (as `goal` of `solveGoal`).
-//! - `refined`: the set it belongs to.  The session precomputes two sets: the
-//!   raw sources, from the safety restrictions alone, and the refined ones,
-//!   which are the raw ones with the formulas of the lemmas marked `[sources]`
-//!   added to every case and saturated again.  A lemma marked `[sources]` is
-//!   proved with the raw set, every other lemma with the refined set.  (The
-//!   added formulas are not an event: a refined case's log continues the log
-//!   of the raw case it comes from.)
-//!
-//!   Within a set, Tamarin finds the source to apply by its goal.  Each pass
-//!   of the saturation that computes a set gives a source for each goal: pass
-//!   n + 1 applies the sources of pass n that have at most one case to the
-//!   cases of pass n.  So the proof applies the sources of the last pass of
-//!   its set, and a source applied while a source is precomputed (a `source`
-//!   event in a case's log) is one of the pass before.  An entry of `sources`
-//!   is a source of one pass of one set; two that have the same goal, set,
-//!   cases and `pruned` are one entry.
-//! - `cases[].log`: the derivation of case `id` (its place in the source's
-//!   list of cases): the log of the case's system from the `solveGoal` of the
-//!   generic goal on, through every pass of the saturation (a pass continues
-//!   the logs of the cases of the pass before).  At the end of each pass the
-//!   store's substitution is restricted to the variables of the source's
-//!   goal (Tamarin's `refineSource`): a `restrict` event (see "Events")
-//!   names the variables of the bindings it drops, which are no longer
-//!   variables of the system.
-//! - `pruned`: the branches that the precomputation dropped, in every pass
-//!   up to this source's (`phase` = `"precompute"`, see below), and the cases
-//!   of the sources applied in its derivation that did not fit the goal they
-//!   were applied to (`phase` = `"apply"`).
-//!
-//! `source` — a case of a source applied to a goal:
-//! `{"srcId", "caseId", "goal", "srcGoal", "inst", "new", "names", "app"}`
-//! (`new`: see "New variables").
-//! - `srcId`, `caseId`: the source and its case.
-//! - `goal`: the goal solved; `srcGoal`: the source's generic goal.
-//! - `app`: the events of the application, which continue the case's log
-//!   `cases[caseId].log` (the state of the equation store, the last `subst`
-//!   and the pending disjunctions carry over from it).  The application
-//!   starts where Tamarin's `refineSource` takes the stored case: it renames
-//!   the case's variables away from those of the goal (an `eqDisj` of the
-//!   renamed pending disjunctions if there are any, then `rename`), poses the
-//!   equations of the generic goal against the goal (`eqs`), and applies the
-//!   equation store (`subst`), which may refute the case or split it.
-//! - `inst`: the renaming of the variables of the refined case to new
-//!   variables of the system (Tamarin's `someInst`), sorted, which follows
-//!   `app`.
-//! - `names`: the name of the case in the proof.
-//! - `refinedIdx`: the place of the case among the refined cases of this
-//!   application that remain once the redundant ones are removed (a source
-//!   case can give several, one per unifier of the goal's equations); the
-//!   `keep` of a `"redundant"` entry of the application names it.
-//!
-//! The events after `source` in the log are those of the conjunction of the
-//! instantiated case with the system; the `source` events of the cases of a
-//! node's step name the node's `srcId`.  A source with no case that fits the
-//! goal (or with no case at all) closes it without a `source` event: the
-//! node's `srcId` names it, and the cases that did not fit are `pruned`
-//! entries with `phase` = `"apply"`.
-//!
-//! # Dropped branches
-//!
-//! A `pruned` entry is `{"why", "log"}` and, where a source is involved,
-//! `"srcId"`, `"caseId"` and `"phase"`:
-//! - `phase` = `"precompute"`: a branch that the precomputation of source
-//!   `srcId` dropped (`caseId` is `null`: it did not become a case).  `log`
-//!   is the branch's whole log from the `solveGoal` of the generic goal.
-//! - `phase` = `"apply"` in `prunedOther` or a source's `pruned`: case `caseId`
-//!   of source `srcId` did not fit the goal it was applied to.  `log` holds
-//!   only the events of the application, as `app` of a `source` event (the
-//!   case's log is in `sources`).  These are the entries of `prunedOther`,
-//!   for the applications in the proof (each list of the cases of one
-//!   source that do not fit one goal once, sorted; the proof nodes of the
-//!   applications name them by index), and entries of a source's `pruned`,
-//!   for the applications in its derivation.
-//! - at a proof node, a branch of the node's step; `log` is the step's log
-//!   up to the drop.  If the step applied a source case (a `source` event in
-//!   `log`), the entry also has `srcId` and `caseId` of the last one and
-//!   `phase` = `"apply"`.
-//!
-//! `why` is `"eqStore"` (the equation store refutes the branch: see `eqs`),
-//! `"unifier"`, `"split"`, `"edgeIndex"`, or `"system"`: the precomputation
-//! dropped a branch whose system has a contradiction.  Such an entry has
-//! `method`, the contradiction as a proof leaf has it, and `unsupported` for
-//! a contradiction that the checker does not have (see "Contradictions").
-//!
-//! The problem that refutes an `"eqStore"` branch is stated by the dead
-//! `eqs` event that ends its log (`eqs`, `posed`, and the event before it,
-//! which posed it: `edges`, `actCase`, `nodeMerge`, ...), except when an
-//! equation has no unifier because of its shape alone, which the solver
-//! decides before it unifies (Tamarin's `contradictoryIf` in
-//! `solveRuleEqs` and `solveFactEqs`): two rule instances of different
-//! rules or with fact lists of different lengths (the rule equations of
-//! merged nodes: the log ends at `nodeMerge`), or two facts with different
-//! tags or arities.  Such an entry has `clash`: `{"rules": [l, r]}` or
-//! `{"facts": [l, r]}`, the first such equation, its sides as the system
-//! holds them (rule instances as in `node`), and no dead `eqs` event.
-//!
-//! `why` = `"edgeIndex"`: two edges clash (Tamarin's
-//! `enforceEdgeUniqueness`): a premise has one incoming edge, so two edges
-//! into one premise come from one conclusion, which they cannot when their
-//! conclusion indices differ; likewise for two edges out of one linear
-//! conclusion whose premise indices differ.  The `mergeEdges` event before
-//! lists the nodes of each clash with the merges the rule found (and the
-//! edges of each); `witness`
-//! is the first clash, `[[c, p], [c', p']]` (`c`/`p` as `[node, index]`,
-//! the edges as the system has them at the drop: none of the merges is
-//! made).
-//!
-//! `why` = `"redundant"`: Tamarin's `removeRedundantCases` (theories with
-//! multisets or bilinear pairing) dropped the branch because its system
-//! equals one that is kept, up to the renaming of the variables that are
-//! not the goal's.  `keep` names the kept one (`null` if the comparison
-//! names none): in a source's precomputation (`phase` `"precompute"`) its
-//! `caseId` in that source; in an application (`phase` `"apply"`) its
-//! `refinedIdx`; at a proof node, the name of the case.  `compared` says
-//! where the two systems are compared, which is where the entry's `log`
-//! ends: `"stepEnd"`, the end of a proof step (after its `rename`; the
-//! kept case's log of the step ends there too, and its proof node
-//! continues it); `"passEnd"`, the end of a pass of a source's
-//! precomputation (every safe goal of the case solved, so possibly several
-//! goal solutions past the fork; the kept case's log in the source of that
-//! pass ends there); `"refineEnd"`, the end of the refinement of a source
-//! case applied to a goal (the kept refined case's `app` ends there).
-//! `renaming` is the renaming of the dropped system's variables onto the
-//! kept one's under which the two compare equal: pairs `[dropped, kept]`
-//! of the names the two systems have at that point (the names the dropped
-//! entry's log ends with, and those the kept case's log has at the same
-//! point), without the variables that are the same in both.  The solver
-//! finds it by normalising both systems (renaming each system's variables
-//! in the order they occur, those of the goal kept) and pairing the
-//! variables with the same normal name; the normal names are not written.
-//!
-//! Dropped candidates.  Solving a chain goal `c ~~> p` (`solveGoal` of a
-//! `chain`), the solver drops some candidates by a filter before they
-//! become cases; each such drop is an entry of the step (at a proof node, in
-//! a source's derivation or an application, as any branch of the step),
-//! whose `log` is the step's log up to the `solveGoal`, `why` the filter,
-//! `candidate` the edge or rule dropped and `witness` what makes the
-//! filter hold:
-//! - `why` = `"forbiddenEdge"` (Tamarin's `forbiddenEdge`): an edge from
-//!   a conclusion of rule `c` into a premise of rule `p` is not considered.
-//!   `witness` = `{"clause", "c", "p"}` with the names of the two rules and
-//!   the clause that holds: `"dExp"` (both `d_exp`), `"dPmult"` (both
-//!   `d_pmult`), `"dPmultEmap"` (`d_pmult` then `d_em`), `"lastApplication"`
-//!   (the same destructor with `remaining` = 1 application left), `"ndc"`
-//!   (both destructors of NDC symbols, any two: Tamarin compares only
-//!   whether each rule is NDC, not the symbol; see finding 3 of the
-//!   soundness report — the drop is recorded, not justified).
-//! - `why` = `"illegalCoerce"` (Tamarin's `illegalCoerce`): the direct edge
-//!   into the premise of a `coerce` node is not considered when the chain's
-//!   message (`witness.term`) is a `"pair"`, an `"inverse"` or a `"product"`
-//!   (`witness.shape`).
-//! - `why` = `"openChain"` (Tamarin's `contradictoryIf (isMsgVar m)` in
-//!   `solveChain`): the chain is not extended by any destructor when its
-//!   message (`witness.term`) is a message variable; only the direct edge
-//!   is a case.
-//! `candidate` is `{"edge": [c, p]}` for the direct edge from the chain's
-//! conclusion into its premise, `{"rule", "c", "prem": 0}` for the
-//! extension of the chain at conclusion `c` by destructor `rule` (a rule
-//! reference as in `node`; its first premise is the one the edge would
-//! enter), or `{"extensions": c}` for every extension at `c`.  So every
-//! chain step covers the direct edge and every rule of `rules.destruct`
-//! (at a multiset union: every component, see `chainUnion`):
-//! each is the first event of a branch after the `solveGoal`
-//! (`chainDirect`, a `node` with the destructor, or `chainUnion`), whether that branch
-//! became a case, a later step's branch or an entry, or the `candidate` of
-//! an entry that ends at the `solveGoal`.  These are
-//! the only filters of a candidate in the solving of a goal: a premise,
-//! action or chain-extension candidate is otherwise skipped only when no
-//! fact of the rule has the goal fact's name and arity (it cannot unify),
-//! and such a skip is not recorded; a candidate that dies after it is
-//! labelled is an entry with its own `why` (`"eqStore"`, ...).
-//!
-//! `why` = `"noRule"`: a premise or action goal with no candidate at all,
-//! so the step has no case: no rule has a fact of the goal fact's name,
-//! persistence and arity among the facts `witness.among` names.
-//! `witness` = `{"fact", "among"}`, `fact` the goal's fact and `among`
-//! `"conclusions"` (a premise goal: the conclusions of `rules.protocol`
-//! and `rules.construct`), `"actions"` (an action at a node not yet
-//! labelled: the actions of every rule of `rules`), or `"nodeActions"` (an
-//! action at a labelled node whose rule has no action).  The entry's `log`
-//! ends where the step starts, in one of two forms:
-//! - at the goal's `solveGoal`, for a premise or action goal of the system;
-//! - at the `chain` goal event that follows a `kdPremise`, for the `Out(t)`
-//!   premise of the `irecv` node that the `kdPremise` added (`fact` is
-//!   `Out(t)` with the `kdPremise`'s `t`, `among` is `"conclusions"`).
-//!   Solving a `KD` premise adds that node, its chain and this premise step
-//!   at once, so the `Out` premise has no `solveGoal` of its own; its
-//!   candidates, like a premise goal's, are the `node` events that follow
-//!   the `chain` event.  (The `KD` premise itself always has a case: the
-//!   `irecv` node.)
-//!
-//! # Events
-//!
-//! `restrict` — `{"dropped": [var]}`: the store's substitution is
-//! restricted to the variables of a source's goal (Tamarin's
-//! `refineSource`): at the end of each pass of a source's precomputation
-//! (the last event of the pass in a case's log), and at the end of the
-//! refinement of a source case applied to a goal (the last event of `app`).
-//! `dropped` lists, sorted, the variables of the bindings it removes; the
-//! substitution has been applied to the system, so they occur nowhere else,
-//! and they are no longer variables of the system: the next `subst` event
-//! lists the bindings that remain, and a later event can list one of them
-//! as new again (the solver's counter may draw it).  No event when the
-//! restriction removes nothing.
-//!
-//! `subst` — `{"s": substitution}`: the substitution of the equation store
-//! as it is applied to the system.  It is written at the start of each
-//! application of the store to the system, at the end of a proof step
-//! (before `rename`), and again whenever the
-//! substitution that is applied differs from the one the last `subst` event
-//! listed: when nodes merge (`nodeMerge`), the rule equations of the merged
-//! nodes are solved (`eqs`) and the store is applied again within the same
-//! pass.  So the substitution that has been applied to the system is the one
-//! of the last `subst` event before (in the log, or in the logs it
-//! continues).  After the `rename` at the end of a proof step the store's
-//! substitution is empty (Tamarin's `cleanup`): the variables of its domain
-//! (under the renaming) are no longer variables of the system, and a later
-//! event can list one of them as new.  Likewise for the variables that a
-//! `restrict` event drops.
-//!
-//! `chainUnion` — `{"c", "p", "j", "new", "k", "args", "prems", "concs",
-//! "known"}`: the first event of a case of a chain step `c ~~> p` whose
-//! conclusion is `KD(t1 ++ .. ++ tn)` (Tamarin's `solveChain`, union arm).
-//! Such a step does not consult `rules.destruct`: besides the direct edge
-//! it has one case per component, in which the new node `j` (the same in
-//! every case of the step; `new` = `[j]`) is the instance of Tamarin's
-//! `mkDUnionRule args t_k`, with premise `prems` = `[KD(t1 ++ .. ++ tn)]`
-//! (the conclusion at `c` itself, so no unification) and conclusion
-//! `concs` = `[KD(t_k)]`, no action, and no variable that is not the
-//! system's.  `args` are the components `t1, .., tn` (flattened, in
-//! Tamarin's order, duplicates kept), the same in every case, and `k` the
-//! index of this case's component.  The events of the case follow: the edge
-//! from `c` into premise 0 of `j` and the chain `(j, 0) ~~> p` (as after a
-//! `chainExt`).  `known` lists, for each component that is a message
-//! variable, in order, `{"k", "node", "path"}`: a node `node` other than
-//! `c`'s with the action `KU(t_k)` (an unsolved action goal or a node's
-//! action) and an order path `path` (as in `less`) from it to `c`'s node,
-//! in the system the step starts from; both `null` if the system has none.
-//! Tamarin does not require one: it leaves a union chain unsolved only when
-//! every component is a message variable with such an action (reflexively:
-//! at `c`'s node or before), and otherwise solves it whatever `known` is.
-//!
-//! New variables.  Every event whose step introduces variables lists them
-//! in `new`, as the solver draws them (from its fresh counter, or by
-//! renaming a rule away from the system).  A variable that an event lists
-//! is not a variable of the system before the event, and a variable of the
-//! system that no earlier event of the path lists (nor the formula of the
-//! lemma, nor a `rename`) comes from one that does:
-//! - `exploitFr` (`{"id", "j", "prem", "new"}`: the `Fr` premise `prem` of
-//!   node `id` gets the fresh rule node `j`): `j`, and, unless the premise's
-//!   term is a fresh variable or name, the fresh variable `~n` to which the
-//!   `eqs` event that follows narrows it;
-//! - `exploitIn`, `exploitKU`, `requiresKU`: the node variable they add;
-//!   `kdPremise`: the node `vl` and the message variable `t`; `fex`: the
-//!   variables of the opened quantifier (`vars`);
-//! - `node`: the variables of `inst`, the rule renamed away from the system
-//!   (Tamarin's `someRuleACInst`), and `id` when the solver drew it for the
-//!   node (a premise solved by a protocol or construction rule, `premCase`,
-//!   and the extension of a chain, `chainExt`; not for an action goal,
-//!   whose node is a variable of the system already);
-//! - `chainUnion`: the node `j`;
-//! - `eqSimp`: the variables of `factor` that the pass drew: the free
-//!   variables that `freshToFree` gives the local variables of a singleton
-//!   (the variables a unifier or a variant introduces become variables of
-//!   the system here, so the new variables of `chosen` of an `eqs` event are
-//!   listed by its `eqSimp` events), the `y` of `abstractSortedVar` and the
-//!   `xi` of `abstractFun`; `[]` for the other passes.
-//! - `source`: every variable of the instantiated case that is not a
-//!   variable of the system before the application (computed from the two
-//!   systems, sorted).  These are images of `inst`, but not only those that
-//!   differ from their variable: `someInst` draws each image from the
-//!   solver's counter, which can give a variable its own name back; the
-//!   images that are no new variables are the goal's.  In `app` the system
-//!   is the refined case, whose variables are renamed away from the goal's
-//!   only, so there `new` is new with respect to the case and the goal.
-//! A `rename` event (`map`) renames every variable it lists; its images are
-//! the variables' names from there on.  `eliminated` lists the variables of
-//! `map` that are in the domain of the store's substitution: they occur
-//! nowhere else in the system (the store's substitution has been applied),
-//! and the store forgets them after the `rename`.
-//!
-//! Terms.  A variable is `{"v": var}`, a constant `{"c": name, "t": tag}`
-//! with `tag` one of `"pub"`, `"fresh"`, `"node"`, `"nat"`, `"abbrev"`,
-//! `"skolem"`, and an application `{"f": name, "k": kind, "a": [args]}`;
-//! `kind` is `"free"`, `"list"` (Tamarin's internal `LIST`, `f` =
-//! `"list"`), `"ac"` (an AC symbol that the theory declares; no unit, no
-//! rewrite rules), `"ac-union"` (multiset union, `f` = `"union"`), or
-//! `"ac-builtin"` / `"c-builtin"` (Diffie-Hellman `Mult`, `Xor`, `NatPlus`,
-//! the bilinear `EMap`; a proof that mentions one other than `Mult` is
-//! outside the fragment).  An AC application is flattened: `a` has two or more
-//! arguments, none of them an application of the same symbol, in Tamarin's
-//! term order.
-//!
-//! Rules.  A rule instance is `{"name", "kind", "prems", "acts", "concs"}`
-//! (and `row` for a rule of Tamarin's Diffie-Hellman intruder rules, the
-//! index of the rule in `data/intruder_variants_dh.spthy`, whose 45 `d_exp`
-//! rules share one name; on the rules of `rules` and the `rule` of a
-//! `node` event, not on a renamed instance)
-//! (facts `{"n": name, "p": persistent, "a": [terms]}`).  `kind` is
-//! `"proto"` for a protocol rule (`name` is its name in the theory, or the
-//! name Tamarin gives a rule it generates, as for a SAPIC process),
-//! `"freshRule"` for Tamarin's `Fresh` rule, `"constr:f"` / `"destr:f"`
-//! for the construction / deconstruction rule of function symbol `f`
-//! (`name` as Tamarin prints the case, `c_f` / `d_f`), and `"coerce"`,
-//! `"irecv"`, `"isend"`, `"pub"`, `"fresh"` (the intruder's rules for
-//! public names and fresh values) for the other intruder rules
-//! (`"unsupported:<rule>"` for an intruder rule outside the fragment).
-//!
-//! A substitution is a list of `{"v": var, "t": term}`.
-//!
-//! `eqs` — one unification step: every equation between terms that the
-//! solver adds to the system goes through it (premise, action and chain
-//! solving, node merges, the equations of an instantiated formula, the
-//! conjunction of a source case).
-//! - `eqs`: the pairs `[l, r]` as given, without the pairs of equal terms.
-//! - `posed`: the same pairs under the substitution of the equation store:
-//!   the problem that is unified.
-//! - `free`, `residual`: Tamarin unifies in two parts.  `free` is the most
-//!   general unifier of `posed` read without AC (it stops at an AC symbol),
-//!   `residual` the equations that this leaves (under `free`), which are
-//!   unified modulo AC.  `null` when the syntactic part already fails.
-//! - `unifiers`: the complete set of AC unifiers of `residual`, as a list
-//!   of substitutions, in the order of the store (see "Order" below).  A
-//!   variable in the range of a unifier that is not a variable of the
-//!   problem is new and local to that unifier.  Without a residual the list
-//!   is `[[]]`; when the problem has no unifier it is `[]`.  Unifier `k` of
-//!   `posed` is `free` followed by `unifiers[k]`.
-//! - `k`: the unifier of this branch (index into `unifiers`).
-//! - `armDisj` (a fork: `k` with more than one unifier): the id of the
-//!   disjunction of its own that unifier `k` becomes, which the `eqSimp`
-//!   events that follow name (the same for every branch of the fork).
-//! - `subst`: the whole substitution of the equation store after the step
-//!   and after the `eqSimp` events that follow the `eqs` event.
-//! - `chosen`: the bindings of `subst` for the variables of `posed`, that
-//!   is, unifier `k` with its new variables under the names they have in
-//!   the system from here on.  It is an instance of unifier `k`, and a
-//!   proper one if the store folded another pending disjunction into its
-//!   substitution in the same step (the `eqSimp` events say so).
-//! - `later` (instead of `k`): the id of a pending disjunction.  The solver
-//!   did not choose: it added `unifiers` to the store as that disjunction
-//!   with a split goal.  Rule equations of merged nodes do this.
-//! - `permuted`: indices of `unifiers` that the solver drops without a
-//!   branch because they differ from another only by exchanging the two
-//!   premises of the construction rule of an AC symbol.
-//!   `permutes` lists, for each dropped one, `{"k", "of", "by"}`: its index,
-//!   the index of the unifier it is a permutation of (kept, or dropped
-//!   later itself), and the test that found it: `"swap"` (the images of the
-//!   two premise variables exchanged, every other binding the same),
-//!   `"swapUpToRenaming"` (the same after a renaming of message variables)
-//!   or `"upToRenaming"` (equal up to such a renaming without the
-//!   exchange).  `swap` is the pair of premise variables.  An entry by
-//!   `"swapUpToRenaming"` or `"upToRenaming"` has `renaming`: the
-//!   substitution `[{"v", "t"}]` that the test found, of message variables
-//!   of the dropped unifier (in its names) by terms in the names of the
-//!   variables of unifier `of`, such that for every key `x` the dropped
-//!   unifier's image of `x` under `renaming` is `of`'s image of `x` (of the
-//!   other variable of `swap` when `x` is one of them, for
-//!   `"swapUpToRenaming"`), modulo AC and C; the other variables of the two
-//!   images must be the same.  The test is Tamarin's: a matching of the
-//!   dropped unifier's images onto the kept one's, so `renaming` need not
-//!   be injective or map variables to variables (the kept unifier is then
-//!   an instance of the dropped one, not the same up to renaming).  `null`
-//!   if the exporter's matching finds none.
-//! - `matcher` (with `chosen`): the substitution `[{"v", "t"}]` of the
-//!   local variables of unifier `k` under which it gives `subst` on the
-//!   variables of `posed` (modulo AC and C), so `chosen` is unifier `k`
-//!   under `matcher`; `null` if the exporter's matching finds none.
-//! - `dead: true`: the branch of this event is refuted by the equation
-//!   store.  The event has no `subst` and no `chosen`; it has
-//!   - `reason`: `"noUnifier"` (`unifiers` is empty, or a pending
-//!     disjunction lost its last alternative when it was unified again
-//!     under the new substitution), `"nonNormal"` (the last alternative of
-//!     a disjunction was dropped because it takes a term of the system out
-//!     of normal form), `"emptyDisj"` (a disjunction was empty to begin
-//!     with), or the `why` of the last alternative dropped otherwise;
-//!   - `disj`: the id of the disjunction that became empty (absent for a
-//!     problem without unifier);
-//!   - for `nonNormal`: `node`, `place`, `path`, `term`, `instance` of the
-//!     `dropped` entry that emptied it (see `eqSimp`).
-//!
-//!   The `eqSimp` events of the refutation follow the event in the same
-//!   log.
-//!
-//! With one live unifier the step is linear and the log goes on.  With
-//! several the system forks: each live unifier gives a branch whose log is
-//! the log so far, then its own `eqs` event (same `eqs`, `posed`,
-//! `unifiers`; its `k`, `subst`, `chosen`), then what follows.  The
-//! branches end up as cases of the proof step or as its `pruned` entries;
-//! two branches of one fork have equal logs up to that `eqs` event.  A
-//! unifier whose branch the store refutes while another unifier lives is a
-//! `pruned` entry with `why` = `"unifier"`, whose log ends with the dead
-//! `eqs` event and its `eqSimp` events.  When the store refutes the whole
-//! step (no unifier, the only unifier, or every unifier of a fork: then
-//! the last one in this log and the others as `"unifier"` entries), the
-//! dead `eqs` event and its `eqSimp` events are the end of the log of the
-//! branch, which whoever posed the equations then drops (a `pruned` entry,
-//! `why` = `"eqStore"` unless the caller has a name for it).
-//!
-//! `node` has `variantSubsts` and `variantsId`: `null` for a rule without
-//! variants (intruder rules), else the variants of the rule as
-//! substitutions of the variables of `inst`, and the id of the pending
-//! disjunction as which the solver adds them to the store.  The list is in
-//! the order of the store and without repeats, so index `k` of the first
-//! `eqSimp` event for `variantsId` is index `k` of `variantSubsts`.  `inst`
-//! is the rule with variables in place of the subterms that the equations
-//! can rewrite; a variant instantiates them.  After the `node` event come
-//! the `eqSimp` events of the simplification of the store with the new
-//! disjunction: a lone variant is folded into the substitution
-//! (`singleton`, or `tautology` for the empty one), and several stay
-//! pending until later steps narrow or split them.
-//!
-//! Where the variants come from.  For a rule with a reducible symbol,
-//! Tamarin replaces the subterms that are not variables or irreducible
-//! applications by variables (`inst` is that rule), asks the algebra
-//! backend for a complete set of variants of the list of the replaced
-//! terms (in term order), drops a variant that puts a fresh name of a `Fr`
-//! premise into another premise, composes each variant with the
-//! abstraction, normalises, restricts it to the variables of the
-//! abstracted rule, and simplifies the resulting disjunction as below
-//! (`simpDisjunction`): what all variants share is applied to the rule,
-//! and `variantSubsts` is what remains, restricted to the rule's variables
-//! and renumbered with the rule.  So `variantSubsts` is not the reply of
-//! the backend, and can have fewer members (after `minimize`) and other
-//! variables.  On the backends `native` and `proved-only` the reply is the
-//! family of `tamarin_theory_maude_variants` of tamarin-algebra, called
-//! with Maude's ranks of the module and the module's equations so that it
-//! lists what Maude lists, in Maude's order (`AlgebraSession::variants`,
-//! `lean_unification::proved_maude_variants`); `Api.variants` of the same
-//! library calls the same export with the same ranks (`maudeRanks`), on the
-//! rules of its own table of the theory.
-//!
-//! Order.  The store keeps a disjunction as a sorted set of substitutions
-//! (Tamarin's `Set`, in the derived order of substitutions).  Every list
-//! of alternatives in this format is in that order: `unifiers`,
-//! `variantSubsts`, `substs` of `eqDisj`, `eqSimp` and `split`.  An index
-//! `k` into a disjunction (`dropped[].k` and `from` of `eqSimp`, `k` of
-//! `split`) is an index into the last listing of the disjunction before
-//! the event, in the same log or in the logs it continues (see `eqDisj`
-//! for how the state carries over): the `substs` of the last `eqSimp` or
-//! `eqDisj` that has its id, the `variantSubsts` of the `node` event with
-//! that `variantsId`, or the `unifiers` of the `eqs` event with that
-//! `later`.  A `rename` event renames the variables of the store; the
-//! order after it is given by the next `eqDisj`, which precedes any use.
-//! (The source event's `inst` likewise renames the disjunctions of a case
-//! that `disjImport` brings in.)
-//! The cases of a split are numbered in another order (by the
-//! substitutions without the name hints of their variables); the `k` of a
-//! `split` event is nevertheless the index in the store's order, and its
-//! `arm` the place in the cases' order.
-//!
-//! `eqDisj` — `{"conj": [{"id": n, "substs": [substitution, ..]}, ..]}`:
-//! the pending disjunctions of the equation store (each a set of
-//! alternative substitutions whose range variables are local), recorded
-//! whenever they are not the ones this log recorded last; a log starts with
-//! none.  It is a snapshot: the changes between two snapshots are the
-//! `eqSimp` events (and the new disjunctions of `node` and `eqs` with
-//! `later`, the arm disjunction of a fork or `split` (`armDisj`), and those
-//! of a source case (`disjImport`)) between them.  A snapshot is written when the solver installs a store,
-//! which is after the events of the step that changed it: the order in a
-//! log is `eqs` (or `split`), its `eqSimp` events, then the `eqDisj` of
-//! the result; and `node`, its `eqSimp` events, `eqDisj`.  A snapshot also
-//! precedes `solveGoal`, `eqs`, `split` and a `node` with variants when the
-//! store changed since the last one.  The state carries over from a proof
-//! step to the steps below it (the log of a step continues the logs of the
-//! steps above), to the `pruned` entries of a step from the end of that
-//! step's log, from a source case's log to `app` of its applications and to
-//! the `pruned` entries of phase `"apply"` of that case; a `pruned` log
-//! repeats no snapshot.
-//! An entry of a disjunction that was listed before (by an earlier
-//! snapshot, an `eqSimp`, the `node` or `eqs` that announced it, or,
-//! through `disjImport`, by the case it comes from) has `from`: for each
-//! alternative, its index in that last listing.  A renaming (`rename`, or
-//! the `inst` of the application of a source) renames the keys of the
-//! alternatives, not their local variables, and the store re-sorts the
-//! set, so the order can change; `from` says how.  An entry without `from`
-//! is the first listing of its disjunction.
-//!
-//! A fork (`eqs` with `k` whose `unifiers` is not `[[]]`) and a `split`
-//! make alternative `k` a disjunction of its own under a new id (`armDisj`),
-//! which the `eqSimp` events that follow name (the first of them naming it
-//! is `minimize` if the alternative is refuted, else `singleton`; events of
-//! other disjunctions may come before it); the split disjunction leaves
-//! the store.
-//!
-//! `disjImport` — `{"ids": [[caseId, id], ..]}`: the conjunction of a
-//! source case with the system adds each pending disjunction of the case
-//! (id `caseId` in the case's log) to the store under the new id `id`.
-//! Every disjunction that the store gets is announced: by `eqs` (`later`),
-//! `node` (`variantsId`), `armDisj` and `disjImport`.
-//!
-//! `eqSimp` — one firing of a simplification of the equation store on one
-//! disjunction, in the order of the firings:
-//! `{"id", "rule", "factor", "dropped", "from", "substs", "new"}` and, for some
-//! rules, `"applied"`, `"removed"`, `"kept"`, `"locals"`.
-//! - `id`: the disjunction.
-//! - `substs`: the disjunction after the firing (`[]` with
-//!   `removed: true` when the firing takes it out of the store).
-//! - `from`: for each member of `substs` the index of the alternative it
-//!   comes from in the disjunction before the firing.
-//! - `kept` (unless `removed`): the indices of the alternatives before the
-//!   firing that have a member in `substs` (the distinct values of `from`,
-//!   ascending); with the indices of `dropped` they are all of them.  An
-//!   alternative that `apply` unifies again under the new substitution is
-//!   kept if it has a unifier left (one member per unifier); `apply` fires
-//!   only on a disjunction that it changes.
-//! - `dropped`: `[{"k", "why"}]`, the alternatives (by index before the
-//!   firing) that have no member in `substs`; `why` is `"nonNormal"`,
-//!   `"duplicate"`, `"tautology"` or `"noUnifier"`.  A `nonNormal` entry
-//!   also has `term` (a term of the system under the store's substitution
-//!   that the alternative takes out of normal form), `instance` (the term
-//!   under the alternative, with the alternative's local variables renamed
-//!   away from the term's), `node`, `place` and `path`: `term` is the
-//!   store's substitution applied to the subterm at `path` (argument
-//!   indices) of the argument at `place` (as in a `nonNormal` witness, see
-//!   "Witnesses") of the node (all three `null` if not found).
-//! - `factor`: the substitution that the firing composes into the store's
-//!   substitution, with the names Tamarin gives the variables it
-//!   introduces; `null` if none.
-//! - `rule`:
-//!   - `"minimize"`: drops repeated alternatives (`duplicate`); if one
-//!     alternative is the empty substitution, drops all others
-//!     (`tautology`); otherwise drops the alternatives that take a term
-//!     out of normal form (`nonNormal`; the check reads the nodes of the
-//!     system as they were before the step).
-//!   - `"removeRenamings"`: removes from each alternative the bindings
-//!     `x -> y` with `y` a variable of the sort of `x` that occurs in no
-//!     other binding of the alternative.
-//!   - `"emptyDisj"`: the disjunction `id` is empty: the store is false.
-//!     No `factor`, `from` or members.
-//!   - `"singleton"`: the disjunction has one alternative; it leaves the
-//!     store (`removed`) and `factor` is the alternative with new system
-//!     variables for its local ones.  `locals` lists the pairs `[local,
-//!     new]` of that renaming.
-//!   - `"tautology"`: the lone alternative is the empty substitution; the
-//!     disjunction leaves the store (`removed`), `factor` is `null`.
-//!   - `"abstractSortedVar"`: every alternative maps `v` to a variable of
-//!     one sort below the sort of `v`; `factor` is `{v -> y}`, `y` new of
-//!     that sort, and each alternative binds `y` instead of `v`.
-//!   - `"identify"`: every alternative maps two variables to the same
-//!     term; `factor` maps one to the other, and each alternative loses
-//!     its binding of the one that is kept.
-//!   - `"abstractFun"`: every alternative maps `v` to an application of
-//!     one symbol; `factor` is `{v -> f(x1, .., xn)}` with new variables,
-//!     and each alternative binds the `xi` to the arguments instead of
-//!     `v` (an AC symbol with differing argument counts: two variables,
-//!     the first argument and the rest).
-//!   - `"abstractName"`: every alternative maps `v` to the same name;
-//!     `factor` is that binding and the alternatives lose it.
-//!   - `"apply"`: after a substitution is composed into the store's (the
-//!     `factor` of the `eqSimp` just before, or the `free` of the `eqs`
-//!     event; repeated here as `applied`), each alternative of each
-//!     pending disjunction is unified again: its bindings `x -> t` become
-//!     the equations `applied(x) = t`, and the alternative is replaced by
-//!     their unifiers (none: `noUnifier`; several members of `substs`
-//!     with the same `from`).  One event per disjunction that changes.
-//!
-//! The simplification runs after every change of the store (`eqs`, a
-//! `node` with variants, `split`), and repeats its rules in the order
-//! above until none fires.
-//!
-//! `split` — a split goal solved:
-//! `{"id", "substs", "k", "arm", "armDisj", "subst"}`: the disjunction (in
-//! the order of the store), the alternative of this branch, its place among
-//! the arms of the split (the order in which the solver makes and numbers
-//! the cases: by the substitutions without the name hints of their
-//! variables, then the store's order), the id of the disjunction of its own
-//! that the alternative becomes (the same for every arm; the `eqSimp`
-//! events that follow name it), the store's substitution after
-//! the `eqSimp` events that follow (the first is the `singleton` that
-//! makes alternative `k` part of the substitution).  A refuted alternative
-//! has `dead: true` with `reason`, `disj` and the fields of `nonNormal` as
-//! for `eqs`, followed by its `eqSimp` events, in a `pruned` entry with
-//! `why` = `"split"` (in the log of the branch when the disjunction has
-//! one alternative).  The goal of the proof step is
-//! `{"ev": "splitGoal", "id": n}`.
-//!
-//! # The fragment
-//!
-//! Outside the fragment.  A log that holds a term with a built-in AC or C
-//! symbol (kind `ac-builtin` or `c-builtin`) other than Diffie-Hellman's
-//! `Mult` (exclusive or, natural-number addition, the bilinear `EMap`)
-//! makes its certificate one without a proof (`fragment: false`).
-//! Diffie-Hellman (`exp`, `inv`, `one`, `DH_neutral`, `Mult`) is inside:
-//! its logs are complete.  From the event with that term to
-//! the end of the log (of the proof step, of a source case, or of the
-//! `pruned` entry) the export records no `eqSimp`, no `eqDisj`, no `reason`
-//! of a dead branch, no `unifiers` (`null`) and no `variantSubsts` and
-//! `variantsId` (`null` with `variants: true`): the disjunctions of those
-//! theories are large, and nothing reads the record.  The reasons of such a
-//! certificate are those of the events that are recorded.  Everything the
-//! file would hold counts: the proof, `prunedOther`, and the cases and
-//! `pruned` entries of the sources it refers to.
-//!
-//! Contradictions.  A proof node that closes its branch by a contradiction
-//! is a leaf `{"method": "contradiction /* <kind> */", "goal": null, "log",
-//! "cases": [], "pruned": []}`, `method` as Tamarin prints it.  Every
-//! leaf names its kind: a proof read from the theory file may say only
-//! `contradiction`; the replay accepts it when the system has a
-//! contradiction, and the leaf names the first one the solver finds (the
-//! one Tamarin's `contradictorySystem` check would report first).  The
-//! checker has the kinds `cyclic`, `non-normal terms`, `from formulas`,
-//! `incompatible equalities` (in Tamarin's words), `forbidden KD-fact`,
-//! `impossible chain`, `non-injective facts` (`NonInjectiveFactInstance`)
-//! and `NodeAfterLast`; a leaf of another kind also has `"unsupported": "contradiction
-//! <Kind>"` (the name of the solver's `Contradiction`, e.g.
-//! `ForbiddenACConstrChain`), which is a reason of the certificate.  A
-//! branch that the precomputation of a source drops by a contradiction (a
-//! `pruned` entry with `why` = `"system"`) has the same `method` and
-//! `unsupported`, with the same effect.
-//!
-//! Witnesses.  A contradiction leaf and a `pruned` entry with `why` =
-//! `"system"` (in a precomputation or an application) also have `witness`:
-//! what the solver's detector of that kind finds, re-run on the system of
-//! the leaf or of the dropped branch (`null` when it has none).  Its shape depends on
-//! the kind (`method`).  An order step is `{"from", "to", "by"}`: two nodes
-//! and the reasons `from < to` holds in the system, a list of
-//! `{"less": reason}` (a less atom), `{"edge": [c, p]}` and `{"chain": [c,
-//! p]}` (an unsolved chain), `c`/`p` as `[node, index]`.
-//! - `cyclic`: `{"cycle": [step]}`, a cycle of the order, each step's `to`
-//!   the next one's `from`, the last one's `to` the first one's `from`.
-//! - `non-normal terms`: `{"node", "place", "term", "subterm", "rule", "matcher"}`: `term`
-//!   is the argument at `place` of the node's rule instance, `{"prem" |
-//!   "conc" | "act": fact, "arg": arg}` or `{"newVar": idx}`, and `subterm`
-//!   a redex in it: Tamarin's detector finds the first subterm (below
-//!   irreducible symbols) that is not in normal form; from there the
-//!   exporter descends into the first argument not in normal form while
-//!   there is one, so every argument of `subterm` (of an AC symbol: every
-//!   flattened argument) is in normal form.  `rule` is `{"lhs", "rhs"}`,
-//!   the first rewriting rule of the signature whose left side matches
-//!   `subterm` at its root modulo AC (variables renamed away from the
-//!   term), and `matcher` the bindings `[{"v", "t"}]` with `subterm` =
-//!   `lhs` under them (modulo AC); both `null` if no rule matches.
-//! - `forbidden KD-fact`: `{"node", "conc", "term"}`: the conclusion (index)
-//!   of the node and its term.
-//! - `impossible chain`: `{"c", "p", "start", "end", "trueSubterm"}`: the
-//!   unsolved chain and the terms of its start and end that no chain can
-//!   join, and Tamarin's `pcTrueSubterm` (every destruction rule is a
-//!   subterm rule; false with Diffie-Hellman's `d_exp`): with it the
-//!   detector compares the root symbol of `end` with the possible root
-//!   symbols of `start`, without it every symbol `end` may have below its
-//!   root (`possibleEndSyms`).
-//! - `forbidden chain` (`ForbiddenChain`): `{"c", "p", "start", "ku"}`: the
-//!   chain, the term at its start and a `KU` node it would need before it.
-//! - `ForbiddenExp`: `{"node", "known"}`: the `d_exp` node, and for each
-//!   message variable `v` of the base `g` of its conclusion (`KD(g^c)`, or
-//!   `KD(g)`) `{"v", "node", "path"}`, a node with the action `KU(v)` and
-//!   an order path from it to the `d_exp` node (both `null` if none).
-//! - `ForbiddenBP`: `{"node"}`.
-//! - `ForbiddenACConstrChain`: `{"nodes": [node]}`, the construction nodes
-//!   the detector's fixpoint keeps.
-//! - `incompatible equalities`: `{"disj": id}`, an empty disjunction of the
-//!   equation store.
-//! - `from formulas`: `{"inserted", "after"}`, the event that put the false
-//!   formula into the system (an `fdisj` with the empty disjunction) and
-//!   the event before it (what made the formula false, often `allInst` or
-//!   `evalAtoms`); `null` if the log has no such event (the formula was
-//!   false before the log).
-//! - `NodeAfterLast`: `{"last", "after", "path": [step], "inTrace"}`, a
-//!   path of order steps from `last` to the node `after` it, and why
-//!   `after` is in the trace (`inTrace`, see "Induction and the last node").
-//! - `NonInjectiveFactInstance`: `{"i", "j", "k", "lastIncompatible",
-//!   "edge", "at"}`, the nodes of the contradiction itself, whether the
-//!   detector found it by its second test (`j` not before `k`, `k` the last
-//!   node and the rules of `j` and `k` not unifiable) instead of by `j <
-//!   k`, the edge `[[i, c], [k, p]]` that carries the injective fact and
-//!   the place `{"prem" | "conc": idx}` of `j`'s fact with the same tag and
-//!   first term (as the detector finds them: the first such edge in the
-//!   edge order, the first such premise, else conclusion; the same shapes
-//!   as a `lastInjMerge` candidate);
-//!   `SuperfluousLearn`: `{"term", "node"}`.
-//! - `SubtermCyclic`: always `null` (the subterm store records only that it
-//!   is false).
-//!
-//! # Grounds of derived facts
-//!
-//! The events that add what the system implies state how the solver
-//! derived it.  Places of a term are as in witnesses (`term_place`); order
-//! paths are lists of order steps.
-//!
-//! `less` — `{"i", "j", "why", "witness"?, "fromCase"?}`: the less atom
-//! `i < j`, written when its insertion changes the system: a new atom, or
-//! a new reason on a stored one (the store keeps one atom per pair, with
-//! the reason of the last insertion); an insertion of a stored atom with
-//! its reason writes nothing.  `fromCase: true` marks an atom of a source case that its
-//! conjunction with the system adds (the case's log derived it, with its
-//! witness).  It has no witness, except an atom by `"injective facts"`:
-//! its witness is derived again at the application, in the application's
-//! names, on the instantiated case together with the nodes of the system
-//! that the case lacks (the goal's node among them), so it can name the
-//! goal's node, its rule and the edge into the goal's premise; the shape is
-//! that of the witness below, and the atom may already be ordered in the
-//! case (the witness does not say it was not).  Absent if that derivation
-//! finds none.  Otherwise, by `why`:
-//! - `"fresh value"`: `{"fresh", "supplier", "at"}`: node `supplier` has
-//!   the premise `Fr(fresh)` and `j` holds `fresh` at `at`: `{"place",
-//!   "contains"}`, the argument at `place` of `j` contains `contains`
-//!   outside a reducible symbol, and `contains` is `fresh` or a term that
-//!   the subterm store says contains it (`at` is `null` only if no place
-//!   holds it).  The solver also checked that the rules of `supplier` and
-//!   `j` are not unifiable.  The ordering of the end of a route:
-//!   `{"route", "supplier", "fresh"}`: `i` is the last node of `route`, the
-//!   nodes from `supplier` joined by edges from single linear conclusions,
-//!   whose tail nodes' rules are not unifiable with `j`'s; `supplier < j` is
-//!   the `less` of the same pass, by the premise `Fr(fresh)` of `supplier`.
-//! - `"normal form condition"`: `{"term", "kd": [i, conc], "ku": j}`: the
-//!   conclusion `conc` of `i` is `KD(term)` and `KU(term)` is an action at
-//!   `j` (of the node or an action goal).
-//! - `"injective facts"`, from the edges of an injective fact:
-//!   `{"case", "edge": [i', c, k], "edgePrem", "j", "place", "jk", "ij"?}`:
-//!   the edge from conclusion `c` of `i'` to premise `edgePrem` of `k`
-//!   carries an injective fact, and the
-//!   premise or conclusion `place` (`{"prem"|"conc": idx}`) of `j` has the
-//!   same tag and first term; `jk` is an order path `j < k`.  Case `"jk"`
-//!   (the rules of `j` and `i'` are not unifiable) gives `j < i'`; case
-//!   `"ij"` (with `ij` an order path `i' < j`, and the rules of `k` and `j`
-//!   not unifiable) gives `k < j`.  From the monotonicity of an injective
-//!   fact: `{"case", "fact", "first", "pos", "arg", "leaf", "width",
-//!   "behaviour", "nodes", "prems", "terms"}`: premise `prems[0]` of node
-//!   `nodes[0]` = `a` and premise `prems[1]` of `nodes[1]` = `b`, both with
-//!   tag `fact` and first term `first`, have `terms` `[s, t]` at place `pos`
-//!   of their trimmed position terms (`trimmedPairTerms`), whose behaviour
-//!   is `behaviour` (`Increasing`, `StrictlyIncreasing`, `Decreasing`,
-//!   `StrictlyDecreasing`); a decreasing behaviour swaps the nodes and is
-//!   read as increasing.  Place `pos` is leaf `leaf` (from 0) of argument
-//!   `arg` of the fact (0 is the first term): the behaviour of the tag
-//!   gives that argument `width` leaves, the components of the
-//!   right-nested pair `<l0, <l1, .., l(width-1)>>`, the last one the rest
-//!   (the whole argument when `width` is 1).  Case
-//!   `"smaller"`: the subterm store says `s` is a strict subterm of `t`,
-//!   giving `a < b`; case `"notSmaller"`: it says `s` is not, and the system
-//!   has `¬(s = t)`, giving `b < a`.
-//! - Other reasons (a formula's atom, the adversary's ordering, ...) have
-//!   no witness: the event that precedes them states them.
-//!
-//! Formulas from injective facts.  The formula events (`fatom`, `fall`) of
-//! the formulas that the monotonicity of an injective fact implies
-//! (Tamarin's `simpInjectiveFactEqMon`) have `why` = `"injective facts"`
-//! and `witness`, the witness of `less` above (`case`, `fact`, `first`,
-//! `pos`, `arg`, `leaf`, `width`, `behaviour`, `nodes`, `prems`, `terms`),
-//! by `case`:
-//! - `"constant"`: the behaviour is `Constant` and `s`, `t` differ: the
-//!   formula is `s = t`;
-//! - `"sameTerm"`: the behaviour is strictly monotone and `s` is `t`: the
-//!   formula is the equality of the two nodes;
-//! - `"comparable"`: the behaviour is strictly monotone, `path` is an order
-//!   path between the two nodes (in either direction), and the system has
-//!   no `¬(s = t)` yet: the formula is `¬(s = t)` (`fall`).
-//! An event of a formula that the system already has is not written, so
-//! neither is its ground.
-//!
-//! `merge` — `{"keep", "remove", "why", "term"?}`: the nodes `remove` are
-//! the node `keep` (their ids are equated), by `why`: `"fresh"` (identical
-//! instances of the `Fresh` rule), `"ku"` (`KU` actions of one term, `term`:
-//! the facts are equated too, by the `eqs` that follows) or `"kd"` (`KD`
-//! conclusions of one term, `term`: the rules are equated too).
-//!
-//! `mergeEdges` — `{"eqs": [[a, b]], "edges": [[[c, p], [c', p']]]}`: the
-//! uniqueness of edges (Tamarin's `enforceEdgeUniqueness`) makes the nodes
-//! of each pair of `eqs` equal, by the two edges `edges[k]` behind pair `k`
-//! (`c`/`p` as `[node, index]`): two edges into one premise (`p` = `p'`,
-//! from conclusions of one index of `a` and `b`) or two edges out of one
-//! linear conclusion (`c` = `c'`, into premises of one index of `a` and
-//! `b`).  On an `edgeIndex` drop the pairs of the clashes follow those, with
-//! their edges (see "Dropped branches").
-//!
-//! `evalAtoms` — `{"f", "f2", "valuation"}`: the stored formula `f`
-//! simplified to `f2` by the atoms whose truth value the system decides.
-//! `valuation` lists each decided atom, in the order the simplification
-//! asked (atoms with bound variables are never asked): `{"atom", "value",
-//! "why"}`, `why` an object with `rule`:
-//! - `sameNode` (`i < i`: false); `before` (`{"from", "to", "path"}`: an
-//!   order path `from < to`; for `i < j` it makes the atom false when it
-//!   goes from `j` to `i` and true when it goes from `i` to `j`, and for
-//!   `i = j` false); `lastBefore` (`{"inTrace"}`: `i < j` with `i` the last
-//!   node and `j` a node, the last node or the time of an unsolved action:
-//!   false); `lastNonUnifiable` (`{"inTrace"}`: `i < j` with `j` the last
-//!   node, `i` in the trace and their rules not unifiable: true).
-//!   `inTrace` says why `j` (`lastBefore`) or `i` (`lastNonUnifiable`) is
-//!   in the trace (see "Induction and the last node").
-//! - `equal` (`x = x`: true); `notUnifiable` (`x = y` without a unifier
-//!   modulo the theory: false); `nodesNonUnifiable` (`i = j` for nodes
-//!   whose rules are not unifiable: false).
-//! - `actionGoal` (`{"solved"}`: `fa @ i` is an action goal, solved or not:
-//!   true); `nodeAction` (`{"act"}`: action `act` of node `i`: true);
-//!   `noUnifiableAction` (no action of node `i` unifies with `fa`: false).
-//! - `isLast` (true); `after` (`{"node", "path", "inTrace"}`: a node of the
-//!   trace after `i`, the order path from `i` to it and why it is in the
-//!   trace: false); `lastAtomNonUnifiable` (`{"last"}`: the rules of `i`
-//!   and of the last node `last` are not unifiable: false).
-//! - `subtermStore` (a subterm atom that the subterm store decides).
-//! The non-unifiability grounds (`notUnifiable`, `nodesNonUnifiable`,
-//! `lastNonUnifiable`, `noUnifiableAction`, `lastAtomNonUnifiable`) and
-//! `subtermStore` state the conclusion of a search the solver ran (a
-//! unification modulo the theory, the subterm store's valuation), not a
-//! certificate of it.
-//!
-//! `allInst` — `{"clause", "store", "inst", "guards", "implied",
-//! "instance"?}`: an instance of the universal `clause` of `store`
-//! (`"formulas"`, or `"lemmas"`: the store of reused lemmas, which holds a
-//! lemma by its conjuncts).  `inst` lists the images of the clause's bound
-//! variables (in binder order); `guards` lists, per guard of the clause,
-//! the system action that the guard matched (`{"node", "act"}` or `{"goal":
-//! i}`, an unsolved action goal), `null` for a guard matched by an
-//! equation or not matched (a guard other than an action or equation
-//! stays a premise of the instance).  `implied` is the instance as the
-//! system stores it; `instance` is the instance before that normalisation
-//! (`normaliseStoredFormula`: nested disjunctions and conjunctions
-//! flattened, repetitions dropped, `true` conjuncts dropped), present when
-//! it differs.
-//!
-//! `fex` — `{"f", "vars", "new", "opened"}`: `opened` is the formula the
-//! existential opens to, as the solver inserts it: the conjunction of its
-//! atoms and body, flattened (`gconj`), which the `fconj` that follows
-//! splits.
-//!
-//! `formulaNorm` — `{"store", "f", "f2"}`: applying the equation store's
-//! substitution to the stored formula `f` of `store` (`"formulas"`,
-//! `"solvedFormulas"`, `"lemmas"`) gives a formula that is stored in the
-//! normal form `f2` (as for `instance`).  Formulas of a store that become
-//! equal are kept once.
-//!
-//! Forced export (`--cert-force`).  A certificate whose reasons are all
-//! of the form `contradiction <Kind>` or `last atom` is written in full
-//! anyway, for negative tests of the checker and for developing its
-//! builder: the top level has `"fragment": false`,
-//! `reasons` as a certificate without a proof, and `"forced":
-//! true`, and then `sources`, `proof` and `prunedOther` as for a proof in
-//! the fragment.  The leaves and `pruned` entries of the unsupported
-//! contradictions are the ones above, with `unsupported`.  Every other
-//! reason (an AC or C symbol with rewrite rules, subterm atoms, ...) still gives a certificate without a
-//! proof.  Without the option, or for a proof in the fragment, the file is
-//! the same as without it (no `forced`).  (A proof by induction needs no
-//! forcing: the events below cover the method and the rules of the last
-//! node.)
-//!
-//! # Induction and the last node
-//!
-//! A proof whose root method is `induction` (Tamarin's `ginduct`) has the
-//! header field `restrictions`: `[{"name", "safety"}]`, the theory's
-//! restrictions in their order, `safety` true for those that the initial
-//! system keeps as lemmas (Tamarin's `isSafetyFormula`: closed, no
-//! existential, no `last`; they are not inducted over, and the sources are
-//! precomputed with them) and false for those conjoined into the system's
-//! formula after the negated lemma (`formulaToSystem`).  No other
-//! certificate has the field.
-//!
-//! `induction` — `{"case", "f", "neg", "ih"?}`: the first event of each of
-//! the two cases' logs (after `step`), `case` its name (`"empty_trace"`,
-//! `"non_empty_trace"`).  `neg` is the system's one formula, the one
-//! inducted over (the negated lemma, conjoined with the non-safety
-//! restrictions); `f` the formula that the case's system gets instead, as
-//! `ginduct` built it: in `empty_trace` `true` or `false` (whether the empty
-//! trace satisfies `neg`), in `non_empty_trace` the conjunction (`gconj`,
-//! flattened) of `neg` and the induction hypothesis `ih`
-//! (`toInductionHypothesis`: `neg` on the trace without its last position,
-//! with `last` atoms).  A `last` atom is `{"last": term}` as in every
-//! formula.
-//!
-//! Reasons.  A `last` atom of the initial system (in the lemma, a
-//! restriction or a reused lemma, not one of the induction hypothesis) is
-//! the reason `last atom`; a negated subterm atom is the reason `negated
-//! subterm atom` (an event `unsupported` with `f`).  The events below
-//! record every rule of the solver that reads the last node:
-//!
-//! `last` — `{"node", "was"}`: the atom `last(node)` is inserted (Tamarin's
-//! `insertLast`).  `was` is the last node before (`null` if none: `node`
-//! becomes the last node); if `was` is another node, the `eqs` of the node
-//! equation `node = was` follow (`solveNodeIdEqs`).
-//!
-//! `fnegLast` — `{"f", "last", "fresh", "new"}`: the formula `f` =
-//! `¬last(i)` is solved by the disjunction `last < i ∨ i < last` (the
-//! `fdisj` that follows), `last` the last node.  With `fresh` the system
-//! had none, and `last` is drawn for it (`freshLVar "last"`) and becomes
-//! the last node (`new` lists it; `[]` otherwise).
-//!
-//! `lastInjMerge` — `{"cands", "ordered", "eqs"}`: Tamarin's
-//! `mergeLastInjectiveFactNodes`.  `cands` lists the candidates `{"i",
-//! "j", "k", "edge": [c, p], "at", "ij"}`: `k` is the last node, the edge
-//! from conclusion `c` of `i` to premise `p` of `k` carries a fact with an
-//! injective tag, `at` (`{"prem"|"conc": idx}`) is the premise or
-//! conclusion of `j` with that tag and first term, and `ij` the order path
-//! `i < j` (the solver reads `j` off the nodes after `i`).  If some
-//! candidate has `j` and `k` ordered, `ordered` is the order path between
-//! them (from `j` to `k` or from `k` to `j`) of the first such candidate
-//! in the order of `cands`, and the system is contradictory (`eqs` is
-//! `null`);
-//! otherwise `ordered` is `null` and `eqs` lists the node equations `[j,
-//! k]` that are solved, in their order, by the `eqs` events that follow.
-//!
-//! `inTrace` (in the grounds `lastBefore`, `lastNonUnifiable`, `after`
-//! and the witness of `NodeAfterLast`): why a node is in the trace, in
-//! the order Tamarin's `isInTrace` asks: `{"node": i}` (a node of the
-//! graph), `"last"` (the last node) or `{"action": fact}` (the time of an
-//! unsolved action goal of `fact`).
-//!
-//! # Debug: snapshots of the system
-//!
-//! With `--cert-snapshots` (off by default; without it the file is byte for
-//! byte the same) each proof node, leaves included, and each case of a
-//! source has `system`: the constraint system there, in the solver's own
-//! names at that point, for comparing a checker's system with the solver's
-//! where they first differ.  It is for debugging only, outside the format's
-//! stability promise, and no part of the proof (it does not make a
-//! certificate leave the fragment).  At a proof node it is the system the
-//! node's step starts from, after the node's `log` (so in the names of the
-//! step's events); at a source case, the case as the precomputation leaves
-//! it (the end of its last pass).  Not at the end of a source case's
-//! application (`app`).  The terms, facts, rules, formulas, goals and
-//! substitutions are encoded as in events:
-//! `{"nodes": [{"id", "rule"}], "edges": [[c, p]], "less": [{"i", "j",
-//! "why"}], "goals": [{"goal", "solved", "looping", "nr"}], "formulas",
-//! "solvedFormulas", "lemmas", "last", "eqStore": {"false", "subst",
-//! "disj": [{"id", "substs"}]}}`.  Nodes are in the order of their ids,
-//! edges in the order of the solver's edge set, less atoms by their two
-//! nodes, goals by `nr` (the goal's number, its age), formulas in the order
-//! of the solver's formula set, `disj` in the order of the store (as
-//! `eqDisj`).  The subterm store is left out.
+//! `tools/cert/validate.py` checks a certificate against the specification
+//! (independently of this exporter); `tools/cert/expand6.py` expands one and
+//! compares it with the event stream of the previous format.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1008,7 +52,7 @@ use crate::guarded::Guarded;
 use crate::rule::{IntrRuleACInfo, ProtoRuleName, RuleACInst, RuleInfo};
 
 /// The version of the certificate format this module writes.
-pub const CERT_FORMAT_VERSION: u32 = 5;
+pub const CERT_FORMAT_VERSION: u32 = 6;
 
 /// The application of a case of a precomputed source: the log of the
 /// refined case continues the case's log (`base` events) with the events of
@@ -1279,8 +323,11 @@ pub struct CertLog {
     /// The pending disjunctions of the equation store as last recorded
     /// (`eqDisj`); none recorded means none pending.
     disj: Option<Event>,
-    /// The substitution of the last `subst` event, as its JSON text.
-    subst: Option<Event>,
+    /// The substitution of the last `subst` event.
+    subst: Option<Arc<crate::tools::equation_store::LNSubst>>,
+    /// The domain of the substitution as the `subst` events of this log
+    /// state it (the base of the next one's `add` and `del`).
+    subst_dom: Arc<std::collections::BTreeSet<LVar>>,
     /// An event of this log (since its last `reset`) holds a term with a
     /// built-in AC or C symbol: a certificate with this log is outside the
     /// fragment, and the log records no detail of the equation store.
@@ -1361,6 +408,7 @@ impl CertLog {
             dead: false,
             disj: None,
             subst: None,
+            subst_dom: Arc::default(),
             outside: false,
             app: None,
             false_formula: None,
@@ -1511,8 +559,9 @@ impl CertLog {
         self.other.clone().or_else(|| self.sink.clone())
     }
 
-    pub fn push(&mut self, ev: Value) {
+    pub fn push(&mut self, mut ev: Value) {
         self.note_listing(&ev);
+        shape(&mut ev);
         let text = event_text(&ev);
         // as `collect_outside` reads a term: `"k"` is the kind of its symbol
         if !self.outside && outside_builtin_in(&text) {
@@ -1557,6 +606,7 @@ impl CertLog {
     /// Start the log of a new proof step.
     pub fn reset(&mut self, step: u64) {
         self.events = Events::default();
+        self.restart_deltas();
         self.events
             .push(event_text(&json!({"ev": "step", "id": step})));
         self.dead = false;
@@ -1600,12 +650,30 @@ impl CertLog {
     /// Record that the substitution `s` (from [`subst`]) is applied to the
     /// system: always, or (`always` false) if it is not the one the last
     /// `subst` event listed.
-    pub fn subst_applied(&mut self, s: Value, always: bool) {
-        let text = s.to_string();
-        if always || self.subst.as_deref() != Some(text.as_str()) {
-            self.subst = Some(Arc::from(text));
-            self.push(json!({"ev": "subst", "s": s}));
+    pub fn subst_applied(&mut self, s: &crate::tools::equation_store::LNSubst, always: bool) {
+        if !always && self.subst.as_deref() == Some(s) {
+            return;
         }
+        self.subst = Some(Arc::new(s.clone()));
+        let dom: std::collections::BTreeSet<LVar> = s.dom().cloned().collect();
+        let add: Vec<Value> = dom.difference(&self.subst_dom).map(var).collect();
+        let del: Vec<Value> = self.subst_dom.difference(&dom).map(var).collect();
+        self.subst_dom = Arc::new(dom);
+        let mut ev = json!({"ev": "subst"});
+        if !add.is_empty() {
+            ev["add"] = add.into();
+        }
+        if !del.is_empty() {
+            ev["del"] = del.into();
+        }
+        self.push(ev);
+    }
+
+    /// The events written from here on are a log of their own (a proof
+    /// step, an application of a source case): the `add` of the next
+    /// `subst` event starts from the empty domain.
+    fn restart_deltas(&mut self) {
+        self.subst_dom = Arc::default();
     }
 
     pub fn set_sink(&mut self, sink: Option<Arc<CertSink>>) {
@@ -1616,6 +684,7 @@ impl CertLog {
     /// is the first `base` events.
     pub fn set_app(&mut self, src: usize, case: usize, base: usize) {
         self.app = Some(SourceApp { src, case, base });
+        self.restart_deltas();
     }
 
     /// The application of a source case that this log is the log of, and
@@ -1745,6 +814,9 @@ impl SourceCert {
 #[derive(Debug, Default)]
 pub struct CertSession {
     table: Mutex<SourceTable>,
+    /// The digest of the theory-file record of each source of the table
+    /// that a certificate referred to.
+    digests: Mutex<BTreeMap<usize, String>>,
     /// `--cert-snapshots`: write the system at each proof node and at the
     /// end of each source case's precomputation (debug only).
     snapshots: bool,
@@ -1889,6 +961,74 @@ fn outside_builtin_in(text: &str) -> bool {
             > text.matches("\"f\":\"Mult\",\"k\":\"ac-builtin\"").count()
 }
 
+/// An event as format 6 writes it: without what the record of the solver
+/// keeps for itself (`note_listing`, the reason of a dead branch) and no
+/// consumer needs, and without the witnesses a consumer recomputes from the
+/// system (the order paths of `less`, the valuation of `evalAtoms`).
+fn shape(ev: &mut Value) {
+    let Some(m) = ev.as_object_mut() else { return };
+    let remove = |m: &mut serde_json::Map<String, Value>, keys: &[&str]| {
+        for k in keys {
+            m.remove(*k);
+        }
+    };
+    match m.get("ev").and_then(Value::as_str).unwrap_or_default() {
+        "eqSimp" => {
+            remove(m, &["substs", "applied", "locals", "removed"]);
+            if let Some(Value::Array(ds)) = m.get_mut("dropped") {
+                for d in ds.iter_mut().filter_map(Value::as_object_mut) {
+                    d.retain(|k, _| k == "k" || k == "why");
+                }
+            }
+        }
+        "eqDisj" => {
+            if let Some(Value::Array(cs)) = m.get_mut("conj") {
+                for c in cs.iter_mut().filter_map(Value::as_object_mut) {
+                    c.remove("substs");
+                }
+            }
+        }
+        "eqs" => remove(m, &["residual", "subst"]),
+        "node" => remove(m, &["variants"]),
+        "source" => remove(m, &["names", "srcGoal"]),
+        "split" => remove(m, &["arm", "substs"]),
+        "fatom" | "fall" => {
+            if let Some(Value::Object(w)) = m.get_mut("witness") {
+                for k in ["first", "leaf", "pos", "terms"] {
+                    w.remove(k);
+                }
+            }
+        }
+        "evalAtoms" => {
+            // whether an atom was decided by the last node (R4, R5)
+            let by_last = m
+                .get("valuation")
+                .and_then(Value::as_array)
+                .is_some_and(|vs| {
+                    vs.iter().any(|v| {
+                        v.pointer("/why/rule")
+                            .and_then(Value::as_str)
+                            .is_some_and(|r| {
+                                matches!(
+                                    r,
+                                    "lastBefore"
+                                        | "lastNonUnifiable"
+                                        | "isLast"
+                                        | "after"
+                                        | "lastAtomNonUnifiable"
+                                )
+                            })
+                    })
+                });
+            m.remove("valuation");
+            if by_last {
+                m.insert("byLast".into(), true.into());
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn var(v: &LVar) -> Value {
     json!({"n": v.name, "i": v.idx, "s": sort_str(v.sort)})
 }
@@ -2001,6 +1141,48 @@ pub fn rule(r: &RuleACInst) -> Value {
         out["row"] = json!(row);
     }
     out
+}
+
+/// A rule of the theory as a `node` event names it: `[class, index]`, the
+/// rule's place in `rules` (`"protocol"`, `"construct"` or `"destruct"`);
+/// `null` for a rule that is not one of them.
+pub(crate) fn rule_index(
+    classified: &crate::constraint::solver::context::ClassifiedRules,
+    r: &RuleACInst,
+) -> Value {
+    let classes = [
+        ("protocol", &classified.protocol),
+        ("construct", &classified.construct),
+        ("destruct", &classified.destruct),
+    ];
+    for (class, rules) in classes {
+        if let Some(i) = rules.iter().position(|(x, _)| std::ptr::eq(x, r) || x == r) {
+            return json!([class, i]);
+        }
+    }
+    // An intruder rule whose premises and actions carry the annotations of
+    // the goal it solves (HS `annotatePrems`): the record's rule, as
+    // annotations are not written.
+    let plain = |x: &RuleACInst| {
+        let mut x = x.clone();
+        for f in x
+            .premises
+            .iter_mut()
+            .chain(x.actions.iter_mut())
+            .chain(x.conclusions.iter_mut())
+        {
+            f.annotations.clear();
+        }
+        x
+    };
+    let bare = plain(r);
+    for (class, rules) in classes {
+        if let Some(i) = rules.iter().position(|(x, _)| plain(x) == bare) {
+            return json!([class, i]);
+        }
+    }
+    // not a rule of the record: written out
+    rule(r)
 }
 
 /// The rules of Tamarin's `data/intruder_variants_dh.spthy` (the
@@ -2124,6 +1306,16 @@ pub fn goal(g: &Goal) -> Value {
         Goal::Split(id) => json!({"ev": "splitGoal", "id": id.0}),
         Goal::Subterm(_) => json!({"ev": "unsupported", "what": "subterm goal"}),
     }
+}
+
+/// The bindings of `now` that `before` does not have (a variable it does
+/// not bind, or binds to another term): what a step changed in the store's
+/// substitution.
+pub fn subst_delta(
+    before: &tamarin_term::subst::Subst<Name, LVar>,
+    now: &tamarin_term::subst::Subst<Name, LVar>,
+) -> Value {
+    bindings(now.iter().filter(|(v, t)| before.image_of(v) != Some(*t)))
 }
 
 pub fn subst(s: &tamarin_term::subst::Subst<Name, LVar>) -> Value {
@@ -2281,9 +1473,20 @@ fn collect_outside(v: &Value, out: &mut Outside<'_>) {
 /// [`collect_outside`] of each event of a log that the walk has not seen.
 fn collect_outside_events(log: &Events, out: &mut Outside<'_>) {
     let events: Vec<Event> = log.unseen(&mut out.blocks).into_iter().cloned().collect();
-    for e in events {
-        collect_outside(&event_value(&e), out);
+    for e in events.iter().filter(|e| may_be_outside(e)) {
+        collect_outside(&event_value(e), out);
     }
+}
+
+/// Whether the text of an event may hold something [`collect_outside`]
+/// reports (so that an event without any is not parsed again).
+fn may_be_outside(text: &str) -> bool {
+    text.contains("unsupported")
+        || text.contains("-builtin\"")
+        || text.contains("\"s\":\"nat\"")
+        || text
+            .match_indices("\"t\":\"")
+            .any(|(i, m)| !text[i + m.len()..].starts_with("pub\""))
 }
 
 /// [`collect_outside`] of a dropped branch as the file has it.
@@ -2297,7 +1500,7 @@ fn collect_outside_pruned(p: &Pruned, out: &mut Outside<'_>) {
     collect_outside(&Value::Object(extra), out);
     match p.app {
         Some(app) => {
-            for e in p.log.iter().skip(app.base) {
+            for e in p.log.iter().skip(app.base).filter(|e| may_be_outside(e)) {
                 collect_outside(&event_value(e), out);
             }
         }
@@ -2340,10 +1543,11 @@ impl Numbering {
         }
     }
 
-    fn note_value(&mut self, v: &Value, logs: &[Events]) {
+    fn note_value(&mut self, v: &Value, logs: &[Events], skips: &[usize]) {
         if let Some(k) = log_ref(v) {
             if let Some(log) = logs.get(k) {
-                log.iter().for_each(|e| self.note_text(e));
+                let skip = skips.get(k).copied().unwrap_or(0);
+                log.iter().skip(skip).for_each(|e| self.note_text(e));
             }
             return;
         }
@@ -2352,8 +1556,8 @@ impl Numbering {
             return;
         }
         match v {
-            Value::Array(xs) => xs.iter().for_each(|x| self.note_value(x, logs)),
-            Value::Object(m) => m.values().for_each(|x| self.note_value(x, logs)),
+            Value::Array(xs) => xs.iter().for_each(|x| self.note_value(x, logs, skips)),
+            Value::Object(m) => m.values().for_each(|x| self.note_value(x, logs, skips)),
             _ => {}
         }
     }
@@ -2429,7 +1633,7 @@ fn write_text(text: &str, ids: &BTreeMap<usize, usize>, out: &mut impl TextOut) 
 /// theirs.
 fn write_expanded(
     v: &Value,
-    logs: &[Events],
+    log_ids: &[usize],
     snaps: &[String],
     ids: &BTreeMap<usize, usize>,
     out: &mut impl TextOut,
@@ -2438,15 +1642,8 @@ fn write_expanded(
         out.push_str(snap);
         return;
     }
-    if let Some(log) = log_ref(v).and_then(|k| logs.get(k)) {
-        out.push('[');
-        for (i, e) in log.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_text(e, ids, out);
-        }
-        out.push(']');
+    if let Some(k) = log_ref(v).and_then(|k| log_ids.get(k)) {
+        out.push_str(&k.to_string());
         return;
     }
     if let Some(k) = single_key(v, SRC_REF) {
@@ -2463,7 +1660,7 @@ fn write_expanded(
                 if i > 0 {
                     out.push(',');
                 }
-                write_expanded(x, logs, snaps, ids, out);
+                write_expanded(x, log_ids, snaps, ids, out);
             }
             out.push(']');
         }
@@ -2475,7 +1672,7 @@ fn write_expanded(
                 }
                 out.push_str(&Value::String(k.clone()).to_string());
                 out.push(':');
-                write_expanded(x, logs, snaps, ids, out);
+                write_expanded(x, log_ids, snaps, ids, out);
             }
             out.push('}');
         }
@@ -2483,11 +1680,96 @@ fn write_expanded(
     }
 }
 
-/// A dropped branch as JSON text, with references to sources.  The branch
-/// of an application of a source case (`app`) holds the events after the
-/// case's log; a branch of the precomputation of source `own` all of its
-/// log.
-fn pruned_text(p: &Pruned, own: Option<usize>) -> String {
+/// The logs of one certificate file or one source record, as a tree: a log
+/// that continues an earlier one names it (`base`), the place in it where
+/// it starts (`from`) and how many of its events it shares (`n`), and
+/// lists only the events after those (`ev`).
+#[derive(Default)]
+struct LogTable {
+    /// Each log's events, those it shares included.
+    seqs: Vec<Vec<Event>>,
+    /// Each log's `(base, from, n)`, if it shares events.
+    heads: Vec<Option<(usize, usize, usize)>>,
+    /// The first place of each event (by its address) in the logs.
+    at: HashMap<usize, (usize, usize)>,
+    /// The logs by their identity and the number of events they skip.
+    by_id: BTreeMap<((usize, Vec<usize>), usize), usize>,
+}
+
+fn event_addr(e: &Event) -> usize {
+    Arc::as_ptr(e) as *const u8 as usize
+}
+
+impl LogTable {
+    /// The number of the log `events` without its first `skip`.
+    fn add(&mut self, events: &Events, skip: usize) -> usize {
+        let key = (events.identity(), skip);
+        if let Some(&k) = self.by_id.get(&key) {
+            return k;
+        }
+        let seq: Vec<Event> = events.iter().skip(skip).cloned().collect();
+        let k = self.seqs.len();
+        let head = seq.first().and_then(|first| {
+            let &(b, from) = self.at.get(&event_addr(first))?;
+            let n = seq
+                .iter()
+                .zip(&self.seqs[b][from..])
+                .take_while(|(x, y)| Arc::ptr_eq(x, y))
+                .count();
+            Some((b, from, n))
+        });
+        let shared = head.map_or(0, |(_, _, n)| n);
+        for (i, e) in seq.iter().enumerate().skip(shared) {
+            self.at.entry(event_addr(e)).or_insert((k, i));
+        }
+        self.seqs.push(seq);
+        self.heads.push(head);
+        self.by_id.insert(key, k);
+        k
+    }
+
+    /// The references to sources in the events of the logs, in order.
+    fn note_sources(&self, numbering: &mut Numbering) {
+        for (seq, head) in self.seqs.iter().zip(&self.heads) {
+            let shared = head.map_or(0, |(_, _, n)| n);
+            seq[shared..].iter().for_each(|e| numbering.note_text(e));
+        }
+    }
+
+    /// `[log]`, each `{"base", "from", "n", "ev"}` (the first three only
+    /// for a log that shares events).
+    fn write(&self, ids: &BTreeMap<usize, usize>, out: &mut impl TextOut) {
+        out.push('[');
+        for (k, (seq, head)) in self.seqs.iter().zip(&self.heads).enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            let shared = match head {
+                Some((b, from, n)) => {
+                    out.push_str(&format!("\"base\":{b},\"from\":{from},\"n\":{n},"));
+                    *n
+                }
+                None => 0,
+            };
+            out.push_str("\"ev\":[");
+            for (i, e) in seq[shared..].iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_text(e, ids, out);
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+    }
+}
+
+/// A dropped branch, with its log in `table`: one of an application of a
+/// source case (`app`) holds the events after the case's log, and names the
+/// source (a reference) and the case; one of the precomputation of a
+/// source (`own`) is of phase `precompute`.
+fn pruned_entry(p: &Pruned, own: bool, table: &mut LogTable) -> Value {
     let mut head = json!({ "why": p.why });
     for (k, v) in &p.extra {
         head[*k] = v.clone();
@@ -2499,52 +1781,53 @@ fn pruned_text(p: &Pruned, own: Option<usize>) -> String {
             head["phase"] = "apply".into();
             app.base
         }
-        (None, Some(own)) => {
-            head["srcId"] = source_ref(own);
-            head["caseId"] = Value::Null;
+        (None, true) => {
             head["phase"] = "precompute".into();
             0
         }
-        (None, None) => 0,
+        (None, false) => 0,
     };
-    let head = head.to_string();
-    let mut out = String::new();
-    out.push_str(head.strip_suffix('}').unwrap_or(&head));
-    out.push_str(",\"log\":[");
-    for (i, e) in p.log.iter().skip(skip).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(e);
-    }
-    out.push_str("]}");
-    out
+    head["log"] = table.add(&p.log, skip).into();
+    head
 }
 
-/// The entry of `sources` for source `k` of the session's table, numbered
-/// `id` in the file.
-fn write_source(
-    id: usize,
-    k: usize,
-    entry: &SourceEntry,
-    ids: &BTreeMap<usize, usize>,
-    out: &mut impl TextOut,
-) {
-    let head = json!({"id": id, "goal": entry.goal, "refined": entry.refined}).to_string();
+/// The record of source `k` of the session's table in the theory file:
+/// `{"goal", "refined", "refs", "logs", "cases", "pruned"}`, with the
+/// digests of the sources it refers to (`refs`, a reference is an index
+/// into it).
+fn source_record(entry: &SourceEntry, digest_of: &dyn Fn(usize) -> String) -> String {
+    let mut table = LogTable::default();
+    let cases: Vec<usize> = entry.cases.iter().map(|l| table.add(l, 0)).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pruned = Vec::new();
+    let mut numbering = Numbering::default();
+    // in the order of the passes, each entry once (an application's list of
+    // cases that do not fit can be recorded in several passes)
+    for part in Derivation::parts(&entry.derivation) {
+        for p in &part.pruned {
+            let e = pruned_entry(p, true, &mut table);
+            let text = e.to_string();
+            if seen.insert(text.clone()) {
+                numbering.note_text(&text);
+                pruned.push(text);
+            }
+        }
+        part.used.iter().for_each(|&k| numbering.note(k));
+    }
+    table.note_sources(&mut numbering);
+    let ids = &numbering.ids;
+    let refs: Vec<String> = numbering.order.iter().map(|&k| digest_of(k)).collect();
+    let mut out = String::new();
+    let head = json!({"goal": entry.goal, "refined": entry.refined, "refs": refs}).to_string();
     out.push_str(head.strip_suffix('}').unwrap_or(&head));
+    out.push_str(",\"logs\":");
+    table.write(ids, &mut out);
     out.push_str(",\"cases\":[");
-    for (c, log) in entry.cases.iter().enumerate() {
+    for (c, k) in cases.iter().enumerate() {
         if c > 0 {
             out.push(',');
         }
-        out.push_str(&format!("{{\"id\":{c},\"log\":["));
-        for (i, e) in log.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_text(e, ids, out);
-        }
-        out.push(']');
+        out.push_str(&format!("{{\"log\":{k}"));
         if let Some(Some(system)) = entry.systems.get(c) {
             out.push_str(&format!(",\"{SNAPSHOT_KEY}\":"));
             out.push_str(system);
@@ -2552,23 +1835,122 @@ fn write_source(
         out.push('}');
     }
     out.push_str("],\"pruned\":[");
-    // in the order of the passes, each entry once (an application's list of
-    // cases that do not fit can be recorded in several passes)
-    let mut seen = std::collections::BTreeSet::new();
-    for p in Derivation::parts(&entry.derivation)
-        .into_iter()
-        .flat_map(|part| part.pruned.iter())
-    {
-        let mut text = String::new();
-        write_text(&pruned_text(p, Some(k)), ids, &mut text);
-        if seen.insert(text.clone()) {
-            if seen.len() > 1 {
-                out.push(',');
-            }
-            out.push_str(&text);
+    for (i, text) in pruned.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
+        write_text(text, ids, &mut out);
     }
     out.push_str("]}");
+    out
+}
+
+/// A record of the theory file: `{"digest": "sha256:<hex>", "<key>": text}`,
+/// the digest that of `text` exactly as written.
+fn theory_record(key: &str, text: &str) -> (String, String) {
+    let digest = format!("sha256:{}", crate::intruder_variants::sha256_hex(text));
+    let line = format!("{{\"digest\":\"{digest}\",\"{key}\":{text}}}");
+    (digest, line)
+}
+
+/// The digest of the record of source `k` (computed once per session),
+/// and the records of it and of the sources it refers to that `new` does
+/// not have yet.
+fn source_digest(
+    session: &CertSession,
+    entries: &[Arc<SourceEntry>],
+    k: usize,
+    stack: &mut Vec<usize>,
+    new: &mut Vec<(String, String)>,
+) -> Result<String, String> {
+    if let Some(d) = session
+        .digests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&k)
+    {
+        return Ok(d.clone());
+    }
+    if stack.contains(&k) {
+        return Err(format!("certificate: source {k} refers to itself"));
+    }
+    let entry = entries
+        .get(k)
+        .ok_or_else(|| format!("certificate: source {k} is not in the session's table"))?;
+    stack.push(k);
+    // the digests of the sources it refers to, first
+    let mut numbering = Numbering::default();
+    for log in &entry.cases {
+        log.iter().for_each(|e| numbering.note_text(e));
+    }
+    for part in Derivation::parts(&entry.derivation) {
+        part.pruned.iter().for_each(|p| numbering.note_pruned(p));
+        part.used.iter().for_each(|&r| numbering.note(r));
+    }
+    let mut refs = BTreeMap::new();
+    for &r in &numbering.order {
+        refs.insert(r, source_digest(session, entries, r, stack, new)?);
+    }
+    stack.pop();
+    let text = source_record(entry, &|r| refs.get(&r).cloned().unwrap_or_default());
+    let (digest, line) = theory_record("source", &text);
+    session
+        .digests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(k, digest.clone());
+    new.push((digest.clone(), line));
+    Ok(digest)
+}
+
+/// Add the records `new` to the theory file `path` (JSON Lines: the header
+/// `{"version": 6, "theory"}`, then one record per line), those it does not
+/// have yet, under an exclusive lock: lemmas of one theory proved by
+/// several processes share it.
+pub fn store_theory_records(
+    path: &std::path::Path,
+    theory: &str,
+    new: &[(String, String)],
+) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    f.lock()?;
+    let header = json!({"version": CERT_FORMAT_VERSION, "theory": theory}).to_string();
+    let mut have = std::collections::BTreeSet::new();
+    let mut first = None;
+    f.seek(std::io::SeekFrom::Start(0))?;
+    for line in std::io::BufReader::new(&f).lines() {
+        let line = line?;
+        if first.is_none() {
+            first = Some(line.clone());
+            continue;
+        }
+        if let Some(d) = line
+            .strip_prefix("{\"digest\":\"")
+            .and_then(|r| r.get(..71))
+        {
+            have.insert(d.to_string());
+        }
+    }
+    let mut w = std::io::BufWriter::new(&f);
+    if first.as_deref() != Some(header.as_str()) {
+        // a file of another format or theory: start it again
+        f.set_len(0)?;
+        have.clear();
+        writeln!(w, "{header}")?;
+    }
+    for (digest, line) in new {
+        if have.insert(digest.clone()) {
+            writeln!(w, "{line}")?;
+        }
+    }
+    w.flush()?;
+    drop(w);
+    f.unlock()
 }
 
 // ---------------------------------------------------------------------------
@@ -2603,6 +1985,9 @@ pub struct ExportedProof {
     /// The sources the proof applies.
     used: Vec<usize>,
     logs: Vec<Events>,
+    /// For each of `logs`, the number of its first events that are not part
+    /// of it.
+    skips: Vec<usize>,
     /// The snapshots of the systems that `proof` refers to.
     snapshots: Vec<String>,
     /// The theory's rules, by class (`rules`).
@@ -2628,23 +2013,32 @@ impl ExportedProof {
 #[derive(Default)]
 struct ExportLogs {
     logs: Vec<Events>,
+    /// For each log, the number of its first events that are not part of it
+    /// (those of the source case an application starts from).
+    skips: Vec<usize>,
     /// The snapshots of the systems (`--cert-snapshots`), as JSON text, by
     /// the number in their references (`$snap`).
     snapshots: Vec<String>,
     /// The place of each log, by its identity (the events are kept alive by
     /// `logs`, so that names one log).
-    by_addr: BTreeMap<(usize, Vec<usize>), usize>,
+    by_addr: BTreeMap<((usize, Vec<usize>), usize), usize>,
 }
 
 impl ExportLogs {
     /// A reference to a list of events.
     fn share(&mut self, events: &Events) -> Value {
-        let id = events.identity();
+        self.share_from(events, 0)
+    }
+
+    /// A reference to a list of events without its first `skip`.
+    fn share_from(&mut self, events: &Events, skip: usize) -> Value {
+        let id = (events.identity(), skip);
         let k = match self.by_addr.get(&id) {
             Some(k) => *k,
             None => {
                 let k = self.logs.len();
                 self.logs.push(events.clone());
+                self.skips.push(skip);
                 self.by_addr.insert(id, k);
                 k
             }
@@ -2686,7 +2080,8 @@ pub fn export_proof(
     ));
     let mut step = 0u64;
     let mut logs = ExportLogs::default();
-    let proof = export_node(ctx, sys, root, json!([]), &sink, &mut step, &mut logs)?;
+    let root_log = logs.share(&Events::default());
+    let proof = export_node(ctx, sys, root, root_log, &sink, &mut step, &mut logs)?;
     let (unfit, unfit_lists) = other.drain_lists();
     let class = |rules: &[crate::constraint::solver::context::RuleWithConstrs]| -> Value {
         rules.iter().map(|(r, _)| rule(r)).collect()
@@ -2698,6 +2093,7 @@ pub fn export_proof(
         unfit_lists,
         used: other.drain_sources(),
         logs: logs.logs,
+        skips: logs.skips,
         snapshots: logs.snapshots,
         rules: json!({
             "protocol": class(&classified.protocol),
@@ -2712,8 +2108,18 @@ pub fn export_proof(
 /// A branch dropped in a proof step.  If the step applied a source case, the
 /// entry names the last case applied.
 fn node_pruned_json(p: &Pruned, logs: &mut ExportLogs) -> Value {
-    if p.app.is_some() {
-        return event_value(&pruned_text(p, None));
+    if let Some(app) = p.app {
+        let mut out = json!({
+            "why": p.why,
+            "srcId": source_ref(app.src),
+            "caseId": app.case,
+            "phase": "apply",
+            "log": logs.share_from(&p.log, app.base),
+        });
+        for (k, v) in &p.extra {
+            out[*k] = v.clone();
+        }
+        return out;
     }
     let mut out = json!({ "why": p.why, "log": logs.share(&p.log) });
     for (k, v) in &p.extra {
@@ -3202,7 +2608,7 @@ pub fn term_place(place: &crate::constraint::solver::contradictions::TermPlace) 
     }
 }
 
-/// The `witness` of a contradiction (see the module documentation).
+/// The `witness` of a contradiction (`docs/certificate-format.md`, contradictions).
 pub fn contradiction_witness(
     ctx: &crate::constraint::solver::context::ProofContext,
     sys: &crate::constraint::system::System,
@@ -3413,7 +2819,7 @@ fn export_node(
         })?;
         let case_log = match case_sys.cert_log() {
             Some(l) => logs.share(l.events()),
-            None => json!([]),
+            None => logs.share(&Events::default()),
         };
         let proof = export_node(ctx, case_sys, child, case_log, sink, step, logs)?;
         out_cases.push(json!({"name": name, "proof": proof}));
@@ -3610,7 +3016,19 @@ pub fn certificate(
     force: bool,
 ) -> Result<String, String> {
     let mut out = String::new();
-    certificate_into(theory, lemma, backend, tree, session, force, &mut out)?;
+    let mut records = Vec::new();
+    let file = theory_file_name(theory);
+    certificate_into(
+        theory,
+        lemma,
+        backend,
+        tree,
+        session,
+        force,
+        &file,
+        &mut records,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -3625,18 +3043,43 @@ pub fn write_certificate(
     tree: Result<ExportedProof, ExportError>,
     session: &CertSession,
     force: bool,
+    dir: &std::path::Path,
     w: &mut dyn std::io::Write,
 ) -> Result<std::io::Result<()>, String> {
     let mut out = WriteOut { w, err: None };
-    certificate_into(theory, lemma, backend, tree, session, force, &mut out)?;
-    Ok(match out.err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    let mut records = Vec::new();
+    let file = theory_file_name(theory);
+    certificate_into(
+        theory,
+        lemma,
+        backend,
+        tree,
+        session,
+        force,
+        &file,
+        &mut records,
+        &mut out,
+    )?;
+    if let Some(e) = out.err {
+        return Ok(Err(e));
+    }
+    Ok(if records.is_empty() {
+        Ok(())
+    } else {
+        store_theory_records(&dir.join(&file), theory, &records)
     })
 }
 
-/// The text of [`certificate`] into `out`; `Err` before anything is
+/// The name of the theory file of the certificates of `theory` (in the
+/// directory of the certificates).
+pub fn theory_file_name(theory: &str) -> String {
+    format!("{theory}.theory.jsonl")
+}
+
+/// The text of [`certificate`] into `out`, and the records of the theory
+/// file it refers to (`theory_file`) in `records`; `Err` before anything is
 /// written.
+#[allow(clippy::too_many_arguments)]
 fn certificate_into(
     theory: &str,
     lemma: &str,
@@ -3644,6 +3087,8 @@ fn certificate_into(
     tree: Result<ExportedProof, ExportError>,
     session: &CertSession,
     force: bool,
+    theory_file: &str,
+    records: &mut Vec<(String, String)>,
     out: &mut impl TextOut,
 ) -> Result<(), String> {
     let outside = |reasons: std::collections::BTreeSet<String>| {
@@ -3663,27 +3108,48 @@ fn certificate_into(
         Ok(ex) => ex,
     };
     let entries = session.entries();
-    // The sources the file refers to: those of the proof (its `source`
-    // events, the sources it applies without a case, the cases that do not
-    // fit), then those of their derivations.
+    // The logs of the file, as a tree; the sources the file refers to: those
+    // of the proof (its `source` events, the sources it applies without a
+    // case, the cases that do not fit).
+    let mut table = LogTable::default();
+    let log_ids: Vec<usize> = ex
+        .logs
+        .iter()
+        .zip(&ex.skips)
+        .map(|(log, &skip)| table.add(log, skip))
+        .collect();
+    let unfit: Vec<Value> = ex
+        .unfit
+        .iter()
+        .map(|p| pruned_entry(p, false, &mut table))
+        .collect();
     let mut numbering = Numbering::default();
-    numbering.note_value(&ex.proof, &ex.logs);
-    ex.unfit.iter().for_each(|p| numbering.note_pruned(p));
+    numbering.note_value(&ex.proof, &[], &[]);
+    unfit.iter().for_each(|e| numbering.note_value(e, &[], &[]));
+    table.note_sources(&mut numbering);
     ex.used.iter().for_each(|&k| numbering.note(k));
+    // and those that these refer to, for the reasons
+    let mut closure = numbering.order.clone();
     let mut next = 0;
-    while let Some(&k) = numbering.order.get(next) {
+    while let Some(&k) = closure.get(next) {
         next += 1;
         let Some(entry) = entries.get(k) else {
             return Err(format!(
                 "certificate: source {k} is not in the session's table"
             ));
         };
+        let mut inner = Numbering::default();
         for log in &entry.cases {
-            log.iter().for_each(|e| numbering.note_text(e));
+            log.iter().for_each(|e| inner.note_text(e));
         }
         for part in Derivation::parts(&entry.derivation) {
-            part.pruned.iter().for_each(|p| numbering.note_pruned(p));
-            part.used.iter().for_each(|&k| numbering.note(k));
+            part.pruned.iter().for_each(|p| inner.note_pruned(p));
+            part.used.iter().for_each(|&r| inner.note(r));
+        }
+        for r in inner.order {
+            if !closure.contains(&r) {
+                closure.push(r);
+            }
         }
     }
 
@@ -3700,7 +3166,7 @@ fn certificate_into(
     ex.unfit
         .iter()
         .for_each(|p| collect_outside_pruned(p, &mut scan));
-    for &k in &numbering.order {
+    for &k in &closure {
         let entry = &entries[k];
         collect_outside(&entry.goal, &mut scan);
         for log in &entry.cases {
@@ -3718,13 +3184,26 @@ fn certificate_into(
         out.push_str(&outside(scan.reasons).to_string());
         return Ok(());
     }
+    // the records of the theory file: the rules and the sources
+    let (rules_digest, rules_line) =
+        theory_record("rules", &std::mem::take(&mut ex.rules).to_string());
+    records.push((rules_digest.clone(), rules_line));
+    let mut digests = Vec::new();
+    for &k in &numbering.order {
+        digests.push(source_digest(
+            session,
+            &entries,
+            k,
+            &mut Vec::new(),
+            records,
+        )?);
+    }
     let ids = &numbering.ids;
-    let texts: Vec<String> = ex
-        .unfit
+    let texts: Vec<String> = unfit
         .iter()
-        .map(|p| {
+        .map(|e| {
             let mut text = String::new();
-            write_text(&pruned_text(p, None), ids, &mut text);
+            write_text(&e.to_string(), ids, &mut text);
             text
         })
         .collect();
@@ -3763,18 +3242,15 @@ fn certificate_into(
     {
         head["restrictions"] = std::mem::take(&mut ex.restrictions);
     }
-    head["rules"] = std::mem::take(&mut ex.rules);
+    head["theoryFile"] = theory_file.into();
+    head["rules"] = rules_digest.into();
+    head["sources"] = digests.into();
     let head = head.to_string();
     out.push_str(head.strip_suffix('}').unwrap_or(&head));
-    out.push_str(",\"sources\":[");
-    for (id, &k) in numbering.order.iter().enumerate() {
-        if id > 0 {
-            out.push(',');
-        }
-        write_source(id, k, &entries[k], ids, out);
-    }
-    out.push_str("],\"proof\":");
-    write_expanded(&ex.proof, &ex.logs, &ex.snapshots, ids, out);
+    out.push_str(",\"logs\":");
+    table.write(ids, out);
+    out.push_str(",\"proof\":");
+    write_expanded(&ex.proof, &log_ids, &ex.snapshots, ids, out);
     out.push_str(",\"prunedOther\":[");
     for (i, o) in other.iter().enumerate() {
         if i > 0 {
@@ -3922,22 +3398,42 @@ mod tests {
 
     #[test]
     fn a_subst_event_is_written_when_the_applied_substitution_changes() {
+        use crate::tools::equation_store::LNSubst;
+        let v = |n: &'static str, i: u64| Term::Lit(Lit::Var(LVar::new(n, LSort::Msg, i)));
+        let x = LVar::new("x", LSort::Msg, 1);
+        let y = LVar::new("y", LSort::Msg, 1);
+        let s1: LNSubst = tamarin_term::subst::Subst::from_list(vec![(x.clone(), v("a", 1))]);
+        let s2: LNSubst = tamarin_term::subst::Subst::from_list(vec![
+            (x.clone(), v("a", 1)),
+            (y.clone(), v("b", 1)),
+        ]);
+        let s3: LNSubst = tamarin_term::subst::Subst::from_list(vec![(y.clone(), v("c", 1))]);
         let mut log = CertLog::new(None);
-        log.subst_applied(json!([1]), true);
+        log.subst_applied(&s1, true);
         // the same substitution again within the application: nothing
-        log.subst_applied(json!([1]), false);
-        // another one: written
-        log.subst_applied(json!([1, 2]), false);
+        log.subst_applied(&s1, false);
+        // another one: written, as the change of its domain
+        log.subst_applied(&s2, false);
         // the start of an application: always written
-        log.subst_applied(json!([1, 2]), true);
+        log.subst_applied(&s2, true);
+        // y's image changes, x leaves the domain
+        log.subst_applied(&s3, false);
         assert_eq!(
             events(&log),
             vec![
-                json!({"ev": "subst", "s": [1]}),
-                json!({"ev": "subst", "s": [1, 2]}),
-                json!({"ev": "subst", "s": [1, 2]}),
+                json!({"ev": "subst", "add": [var(&x)]}),
+                json!({"ev": "subst", "add": [var(&y)]}),
+                json!({"ev": "subst"}),
+                json!({"ev": "subst", "del": [var(&x)]}),
             ]
         );
+    }
+
+    /// The logs of `table`, as written.
+    fn written(table: &LogTable) -> Value {
+        let mut out = String::new();
+        table.write(&BTreeMap::new(), &mut out);
+        serde_json::from_str(&out).expect("the logs are JSON")
     }
 
     #[test]
@@ -3960,15 +3456,17 @@ mod tests {
         log.prune("eqStore");
         let pruned = sink.drain();
         assert_eq!(pruned.len(), 1);
+        let mut table = LogTable::default();
         assert_eq!(
-            event_value(&pruned_text(&pruned[0], None)),
+            pruned_entry(&pruned[0], false, &mut table),
             json!({"why": "eqStore", "srcId": {"$src": 7}, "caseId": 2, "phase": "apply",
-                   "log": [{"ev": "rename"}]})
+                   "log": 0})
         );
+        assert_eq!(written(&table), json!([{"ev": [{"ev": "rename"}]}]));
     }
 
     #[test]
-    fn a_branch_of_a_precomputation_names_its_source_and_no_case() {
+    fn a_branch_of_a_precomputation_is_of_its_own_source() {
         let sink = CertSink::new();
         let mut log = CertLog::new(Some(sink.clone()));
         log.push(json!({"ev": "solveGoal"}));
@@ -3977,10 +3475,34 @@ mod tests {
             vec![("method", json!("contradiction /* cyclic */"))],
         );
         let pruned = sink.drain();
+        let mut table = LogTable::default();
         assert_eq!(
-            event_value(&pruned_text(&pruned[0], Some(4))),
-            json!({"why": "system", "method": "contradiction /* cyclic */", "srcId": {"$src": 4},
-                   "caseId": null, "phase": "precompute", "log": [{"ev": "solveGoal"}]})
+            pruned_entry(&pruned[0], true, &mut table),
+            json!({"why": "system", "method": "contradiction /* cyclic */",
+                   "phase": "precompute", "log": 0})
+        );
+    }
+
+    #[test]
+    fn a_log_that_continues_another_names_the_shared_events() {
+        let mut log = CertLog::new(None);
+        log.push(json!({"ev": "step", "id": 0}));
+        log.push(json!({"ev": "solveGoal"}));
+        let mut a = log.clone();
+        a.push(json!({"ev": "a"}));
+        let mut b = log.clone();
+        b.push(json!({"ev": "b"}));
+        let mut table = LogTable::default();
+        assert_eq!(table.add(a.events(), 0), 0);
+        assert_eq!(table.add(b.events(), 0), 1);
+        // the same log again: the same number
+        assert_eq!(table.add(a.events(), 0), 0);
+        assert_eq!(
+            written(&table),
+            json!([
+                {"ev": [{"ev": "step", "id": 0}, {"ev": "solveGoal"}, {"ev": "a"}]},
+                {"base": 0, "from": 0, "n": 2, "ev": [{"ev": "b"}]}
+            ])
         );
     }
 

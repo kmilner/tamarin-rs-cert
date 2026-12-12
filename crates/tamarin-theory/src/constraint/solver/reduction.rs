@@ -2045,7 +2045,6 @@ impl<'ctx> Reduction<'ctx> {
                     for (arm, store, _) in &mut live_arms {
                         let k = arm_unifier.get(*arm).copied().flatten();
                         let mut ev = base(k);
-                        ev["subst"] = super::cert::subst(&store.subst);
                         ev["chosen"] = cert_chosen(&c.vars, store);
                         if cert_detail {
                             ev["matcher"] = cert_matcher(k.and_then(|k| full.get(k)), store);
@@ -2137,7 +2136,6 @@ impl<'ctx> Reduction<'ctx> {
                 }
                 if let Some((c, full, unifiers)) = &cert {
                     let mut ev = c.event(unifiers);
-                    ev["subst"] = super::cert::subst(&store.subst);
                     ev["chosen"] = cert_chosen(&c.vars, &store);
                     match split {
                         // the choice is left to a split of this disjunction
@@ -3140,34 +3138,18 @@ fn simp_split_arms(
 }
 
 /// Certificate export: the `eqSimp` events of the steps of a store
-/// simplification.  A substitution dropped by the contradiction check comes
-/// with the term it takes out of normal form.
+/// simplification.  (A substitution dropped by the contradiction check is
+/// named with its `why` only: which term it takes out of normal form is for
+/// the consumer to find, if it needs to.)
 fn cert_simp_events(
     trace: &[crate::tools::equation_store::SimpStep],
-    checker: Option<&crate::constraint::solver::contradictions::SubstNfChecker>,
+    _checker: Option<&crate::constraint::solver::contradictions::SubstNfChecker>,
 ) -> Result<Vec<serde_json::Value>, crate::prove::ProveError> {
     let mut out = Vec::with_capacity(trace.len());
     for step in trace {
         let mut dropped = Vec::with_capacity(step.dropped.len());
         for d in &step.dropped {
-            let mut item = serde_json::json!({"k": d.k, "why": d.why});
-            if let (Some(subst), Some(free), Some(checker)) = (&d.subst, &step.free, checker)
-                && let Some((at, term, instance)) = checker
-                    .witness(free, subst)
-                    .map_err(crate::tools::equation_store::AddEqsError::from)?
-            {
-                item["node"] = at.as_ref().map(|(n, _, _)| super::cert::var(n)).into();
-                item["place"] = at
-                    .as_ref()
-                    .map(|(_, place, _)| super::cert::term_place(place))
-                    .into();
-                item["path"] = at
-                    .as_ref()
-                    .map(|(_, _, path)| serde_json::json!(path))
-                    .into();
-                item["term"] = super::cert::term(&term);
-                item["instance"] = super::cert::term(&instance);
-            }
+            let item = serde_json::json!({"k": d.k, "why": d.why});
             dropped.push(item);
         }
         let mut ev = serde_json::json!({
@@ -3219,9 +3201,8 @@ fn cert_prune_copy(
 
 /// Certificate export: why a store became false, read off the `eqSimp`
 /// events of its simplification and written into the event `ev` that
-/// records the dead branch: `reason`, the disjunction `disj` that became
-/// empty, and for `nonNormal` the node, term and instance of the last
-/// substitution dropped.
+/// records the dead branch: `reason` and the disjunction `disj` that became
+/// empty.
 fn cert_dead_reason(ev: &mut serde_json::Value, simp: &[serde_json::Value]) {
     // the step that left a disjunction empty
     let emptied = simp.iter().rev().find(|e| {
@@ -3243,14 +3224,7 @@ fn cert_dead_reason(ev: &mut serde_json::Value, simp: &[serde_json::Value]) {
     ev["disj"] = emptied["id"].clone();
     let dropped = emptied["dropped"].as_array().map_or(&[][..], |d| d);
     match dropped.iter().rev().find(|d| d["why"] == "nonNormal") {
-        Some(d) => {
-            ev["reason"] = "nonNormal".into();
-            for key in ["node", "place", "path", "term", "instance"] {
-                if let Some(v) = d.get(key) {
-                    ev[key] = v.clone();
-                }
-            }
-        }
+        Some(_) => ev["reason"] = "nonNormal".into(),
         None => {
             ev["reason"] = match dropped.last() {
                 Some(d) => d["why"].clone(),
@@ -4014,7 +3988,7 @@ impl<'ctx> Reduction<'ctx> {
         if sys.cert_on() {
             // the store before the variants are added
             sys.cert_sync_disj();
-            let cert_rule = super::cert::rule(rule);
+            let cert_rule = super::cert::rule_index(&self.ctx.classified_rules, rule);
             cert_node_event(&mut sys, &i, id_new, &ru, cert_rule, constrs.as_deref());
         }
         let mut branch = Reduction::new_inheriting(self.ctx, sys, fresh.next_index());
@@ -4617,6 +4591,10 @@ impl<'ctx> Reduction<'ctx> {
         // `perform_split` gives the alternative of each arm a disjunction of
         // its own, under the store's next id
         let arm_disj = self.sys.eq_store().next_split.0;
+        let cert_before = cert_substs
+            .is_some()
+            .then(|| self.sys.eq_store().subst.clone())
+            .unwrap_or_default();
         let cert_split =
             |arm: usize, store: Option<&crate::tools::equation_store::EquationStore>| {
                 let mut ev = serde_json::json!({
@@ -4628,7 +4606,9 @@ impl<'ctx> Reduction<'ctx> {
                     "armDisj": arm_disj,
                 });
                 match store {
-                    Some(store) => ev["subst"] = super::cert::subst(&store.subst),
+                    Some(store) => {
+                        ev["subst"] = super::cert::subst_delta(&cert_before, &store.subst)
+                    }
                     None => ev["dead"] = true.into(),
                 }
                 ev
@@ -4842,9 +4822,9 @@ impl Reduction<'_> {
     /// system starts (`subst`, with the store's substitution).
     fn cert_subst_event(&mut self) {
         if self.sys.cert_on() && !self.sys.eq_store().subst.is_empty() {
-            let s = super::cert::subst(&self.sys.eq_store().subst);
+            let s = self.sys.eq_store().subst.clone();
             if let Some(log) = self.sys.cert_log_mut() {
-                log.subst_applied(s, true);
+                log.subst_applied(&s, true);
             }
         }
     }
@@ -4855,9 +4835,8 @@ impl Reduction<'_> {
     /// merged nodes).
     fn cert_subst_applied(&mut self, subst: &crate::tools::equation_store::LNSubst) {
         if self.sys.cert_on() && !subst.is_empty() {
-            let s = super::cert::subst(subst);
             if let Some(log) = self.sys.cert_log_mut() {
-                log.subst_applied(s, false);
+                log.subst_applied(subst, false);
             }
         }
     }

@@ -1,83 +1,57 @@
 #!/usr/bin/env python3
-"""Structural checks of version 4 and 5 certificates.
+"""Conformance checks of format-6 certificates (docs/certificate-format.md).
 
-  validate.py FILE.json ...
+  validate.py LEMMA.json ...
 
-- no reference of the writer is left (`$src`, `$log`);
-- `sources` are numbered 0..n-1 and their cases 0..m-1; `refined` is a bool;
-- every `srcId` / `caseId` (of `source` events, anywhere, and of `pruned`
-  entries) names a source and a case of the table (`caseId` null exactly for
-  phase "precompute");
-- a `source` event has srcId, caseId, goal, srcGoal, inst, names, app and no
-  `log`; its `app` starts with `rename` (or `eqDisj`, `rename`); `srcGoal` is the source's goal;
-- a `pruned` entry of phase "precompute" is in the `pruned` of its own
-  source; one of phase "apply" in `prunedOther` or a source's `pruned` has a
-  log that starts so too; one at a proof node names the last
-  `source` event of its log;
-- a proof node that is not a leaf has `srcId` (null or a source of the
-  table); a leaf has none; the top-level `source` events of the node's
-  cases and pruned entries name the node's `srcId`; a node that solves a
-  premise or action goal with no case and no pruned entry has a `srcId`
-  (a source closed the goal), counted;
-- every event that introduces variables has `new` (a list), which lists
-  no variable seen earlier on the path, and the variables a unifier brings
-  into `chosen` are listed by the eqSimp events after it (check_new.py);
-  every `eqs`
-  event with `k` and `chosen` has `chosen` an instance of `unifiers[k]`
-  where some unifier is (check_k.py);
-- an entry with why "redundant" has `keep` and `renaming`: at a proof node
-  `keep` names a case of the node, in a source's precomputation a case of
-  that source, in an application an index (`refinedIdx`);
-- every entry with why "system" (from a source's precomputation) has
-  `method`, and `unsupported` exactly when the certificate's reasons say so;
-- version 4: every contradiction leaf and entry with why "system" has
-  its kind in `method` (next revision: also a leaf of a proof read from the
-  theory file) and `witness` (checked by check_witness: a cycle closes and each of its steps
-  has a reason whose nodes are the step's; a path goes from `last` to
-  `after`; the shape of every other kind); a `split` has an integer `arm`;
-  a singleton `eqSimp` has `locals` whose images are its `new`; an `eqs`
-  event with `matcher` has `chosen` = unifiers[k] under `matcher` (modulo
-  AC and C); `permutes` lists exactly the `permuted` indices, each with an
-  `of` in range other than itself, and (next revision) by a test up to
-  renaming, a `renaming` of message variables that maps the dropped
-  unifier onto the kept one (after the swap for swapUpToRenaming); a `nonNormal` drop with a node has a
-  place and a path; an `eqSimp` that keeps its disjunction has `kept`, the
-  distinct `from`, disjoint from `dropped`; a node with `staleGoal` solves a
-  premise goal whose fact is not `nodeFact`, and its `merge` (if any) names
-  a disjunction that an `eqs` with `later` on the path to the node created;
-- the grounds of derived facts (format 4): the `armDisj` of a fork or
-  `split` is named by a following `eqSimp` (its first one a singleton or
-  minimize); within a log, every disjunction of
-  an `eqDisj` after the first was in the one before or announced since
-  (`later`, `variantsId`, `armDisj`, `disjImport`); a `less` with a witness
-  fits its reason (the nodes of the witness are the atom's, order paths
-  are connected and end where they should); each decided atom of an
-  `evalAtoms` fits its ground (`before`: the path's ends are the atom's
-  nodes, in the direction that gives the value); an `allInst` has one image
-  per bound variable and one entry per guard (a reference exactly for an
-  action guard, whose time under `inst` is the referenced node), and its
-  `instance` (or `implied`) is the clause's body under `inst`; `fex` has
-  `opened`; `formulaNorm` changes the formula; `rename`'s `eliminated` is a
-  subset of its map's variables; no rule kind `constr:_f`/`destr:_f`, and
-  the rule `Fresh` has kind `freshRule`;
-- (next revision) an `edgeIndex` entry has a witness of two clashing edges;
-- (next revision) a candidate dropped by a chain filter (`forbiddenEdge`,
-  `illegalCoerce`, `openChain`) is an entry of a chain goal's step whose candidate is
-  that chain's direct edge or an extension at its conclusion, with a
-  witness that fits the filter;
-- (next revision) a proof node's `prunedOther` lists sorted indices of
-  entries of the file's `prunedOther`, each of phase "apply" and of the
-  node's `srcId`; every entry of phase "apply" is named by a node;
-- `from` of `eqDisj` (next revision): within a log, an entry of a
-  disjunction listed earlier in the log (snapshot, `eqSimp`, `node` with
-  `variantsId`, `eqs` with `later`; keys renamed by `rename`) or imported
-  by `disjImport` has `from`, and each alternative is the one `from` names
-  in that listing; otherwise `from`, if present, is a list of distinct
-  indices, one per alternative;
-- every source of the table is reachable: from the proof and
-  `prunedOther`, or from the cases and pruned entries of a reachable source,
-  or it is the source of a goal that the proof closes without a case.
+The checks use only the files and the specification, not the exporter that
+wrote them; a certificate of any conforming exporter passes them.
+
+Files and tables:
+- the lemma file has `version` 6; its `theoryFile` (next to it) has the
+  header `{"theory", "version": 6}` and records `{"digest", "rules"|"source"}`,
+  each digest the SHA-256 of the record's text as written, none twice; the
+  lemma's `rules` and every digest of its `sources` (and of a source
+  record's `refs`) name a record of the right kind;
+- logs: each is `{"ev"}` or `{"base", "from", "n", "ev"}` with an earlier
+  base and a range inside it; a `subst` event has only `add`/`del`, adds
+  no variable of the domain and deletes only variables of it (the domain
+  counted from empty at the start of each log and of each `app`); every
+  `log` of a proof node, pruned entry and source case is an index of its
+  file's (or record's) table; a `node` event's `rule` is `[class, i]` of
+  the rules record or a rule written out;
+- no writer reference is left (`$src`, `$log`, `$snap`, `$unfit`).
+
+Then, on the resolved certificate (sources numbered as the lemma's
+`sources`, then the sources they refer to):
+- source references (`srcId` of nodes, events, pruned entries) and case
+  ids are in range; a precompute entry of a source record has no
+  `srcId`/`caseId`; an apply entry's log starts with `rename` (or
+  `eqDisj`, `rename`); a node's pruned entries name its last `source` event;
+- a `source` event has exactly srcId, caseId, refinedIdx, goal, inst, app
+  (and `new`, among the images of `inst`);
+- a proof node that is not a leaf has `srcId`; a leaf has none and has a
+  contradiction kind and a witness that fits it (check_witness);
+- every event that introduces variables lists them in `new`, and no
+  variable is used before it is introduced (check_new.py);
+- the fields format 6 does not write are absent (eqSimp substs, applied,
+  locals, removed and dropped details; eqDisj alternatives; split arm and
+  substs; evalAtoms valuation); `eqDisj` `from` lists distinct indices;
+  a `less` witness, where written, fits its reason; `eqs` `matcher`,
+  `permutes` and `k` fit `unifiers`/`chosen`;
+- the `armDisj` of a `split`/`eqs` is named by a later `eqSimp`; every
+  disjunction of an `eqDisj` after the first of its log was in the one
+  before or announced since (`later`, `variantsId`, `armDisj`,
+  `disjImport`); `allInst`, `fex`, `formulaNorm`, `rename`, `induction`,
+  `restrict`, `chainUnion`, `merge`, `mergeEdges`, `last` events have
+  their shapes;
+- redundant entries name a case to keep and a renaming; `prunedOther`
+  entries are of phase apply and named by a node of their source;
+- chain and premise/action steps list every candidate rule
+  (chain_steps, goal_steps);
+- `reasons`: the unsupported contradictions are exactly the
+  `contradiction ...` reasons; `fragment: false` with a proof is `forced`.
 """
+import hashlib
 import json
 import os
 import sys
@@ -497,12 +471,12 @@ def less_witness_ok(e):
         c = w.get('case')
         if 'edgePrem' in w and not (isinstance(w['edgePrem'], int) and w['edgePrem'] >= 0):
             return 'injective edgePrem %r' % (w['edgePrem'],)
+        # (the orderings j < k and i < j are the consumer's to find)
         if c == 'jk':
-            ok = i == w['j'] and j == w['edge'][0] and path_ok(w['jk'], w['j'], w['edge'][2])
+            ok = i == w['j'] and j == w['edge'][0] and 'jk' not in w
             return None if ok and w.get('place') else 'injective jk'
         if c == 'ij':
-            ok = i == w['edge'][2] and j == w['j'] and path_ok(w['jk'], w['j'], w['edge'][2]) \
-                and path_ok(w['ij'], w['edge'][0], w['j'])
+            ok = i == w['edge'][2] and j == w['j'] and 'jk' not in w and 'ij' not in w
             return None if ok and w.get('place') else 'injective ij'
         if c in ('smaller', 'notSmaller'):
             bad = mono_place_ok(w)
@@ -525,8 +499,13 @@ def mono_place_ok(w):
     p, a, l, n = w.get('prems'), w.get('arg'), w.get('leaf'), w.get('width')
     if not (isinstance(p, list) and len(p) == 2 and all(isinstance(x, int) and x >= 0 for x in p)):
         return 'prems %r' % (p,)
-    if not (isinstance(a, int) and a >= 1 and isinstance(n, int) and n >= 1 and isinstance(l, int) and 0 <= l < n):
-        return 'arg/leaf/width %r/%r/%r' % (a, l, n)
+    if not (isinstance(a, int) and a >= 1 and isinstance(n, int) and n >= 1):
+        return 'arg/width %r/%r' % (a, n)
+    if 'leaf' not in w:
+        # (a formula's ground: `leaf` and `pos` are not written)
+        return None
+    if not (isinstance(l, int) and 0 <= l < n):
+        return 'leaf/width %r/%r' % (l, n)
     if not (isinstance(w.get('pos'), int) and w['pos'] >= l):
         return 'pos %r before leaf %r' % (w.get('pos'), l)
     return None
@@ -541,29 +520,27 @@ def formula_ground_ok(e):
     bad = mono_place_ok(w)
     if bad or 'prems' not in w:
         return bad or 'no prems'
-    nodes, terms = w.get('nodes'), w.get('terms')
-    if not (isinstance(nodes, list) and len(nodes) == 2 and isinstance(terms, list) and len(terms) == 2):
-        return 'nodes/terms'
+    nodes = w.get('nodes')
+    if not (isinstance(nodes, list) and len(nodes) == 2) or set(w) & {'first', 'leaf', 'pos', 'terms'}:
+        return 'nodes, or fields format 6 does not write'
     pair = lambda l: sorted(key(canon(x)) for x in l)
     c = w.get('case')
     if c == 'constant':
         if w.get('behaviour') != 'Constant' or e['ev'] != 'fatom':
             return 'constant: behaviour %r, event %s' % (w.get('behaviour'), e['ev'])
         eq = (f.get('ato') or {}).get('eq')
-        return None if eq and pair(eq) == pair(terms) and pair(terms)[0] != pair(terms)[1] else 'constant: formula is not s = t'
+        return None if eq else 'constant: formula is not s = t'
     if c == 'sameTerm':
         eq = (f.get('ato') or {}).get('eq')
         if 'Strictly' not in str(w.get('behaviour')) or e['ev'] != 'fatom' or not eq:
             return 'sameTerm: behaviour %r, event %s' % (w.get('behaviour'), e['ev'])
-        if key(canon(terms[0])) != key(canon(terms[1])):
-            return 'sameTerm: the terms differ'
         return None if pair(eq) == pair([{'v': n} for n in nodes]) else 'sameTerm: formula is not the nodes\' equality'
     if c == 'comparable':
         if 'Strictly' not in str(w.get('behaviour')) or e['ev'] != 'fall':
             return 'comparable: behaviour %r, event %s' % (w.get('behaviour'), e['ev'])
         g = f.get('guards') or []
         if not (f.get('q') == 'all' and not f.get('vars') and f.get('body') == {'disj': []}
-                and len(g) == 1 and 'eq' in g[0] and pair(g[0]['eq']) == pair(terms)):
+                and len(g) == 1 and 'eq' in g[0]):
             return 'comparable: formula is not not(s = t)'
         a, b = nodes
         return None if path_ok(w.get('path'), a, b) or path_ok(w.get('path'), b, a) else 'comparable: path'
@@ -752,7 +729,7 @@ def last_event_ok(e):
         return None if e['new'] == ([e['last']] if e['fresh'] else []) else 'fnegLast new'
     if ev == 'lastInjMerge':
         cands = e.get('cands')
-        if not cands or not all({'i', 'j', 'k', 'edge', 'at', 'ij'} <= set(c) for c in cands):
+        if not cands or not all({'i', 'j', 'k', 'edge', 'at'} <= set(c) and 'ij' not in c for c in cands):
             return 'lastInjMerge cands'
         if len({key(c['k']) for c in cands}) != 1:
             return 'lastInjMerge: not one last node'
@@ -761,8 +738,6 @@ def last_event_ok(e):
                 return 'lastInjMerge edge %r' % (c['edge'],)
             if not (isinstance(c['at'], dict) and len(c['at']) == 1 and set(c['at']) <= {'prem', 'conc'}):
                 return 'lastInjMerge at %r' % (c['at'],)
-            if not path_ok(c['ij'], c['i'], c['j']):
-                return 'lastInjMerge ij'
         o = e.get('ordered')
         if o is not None:
             ends = {key(o[0]['from']), key(o[-1]['to'])} if o else set()
@@ -904,21 +879,200 @@ def is_subterm(s, t):
     return isinstance(t, dict) and any(is_subterm(s, a) for a in t.get('a') or [])
 
 
+def read_theory_file(path, errs):
+    """The records of a theory file, {digest: (kind, value)}, each checked
+    against its digest (the SHA-256 of the record's text as written)."""
+    recs = {}
+    prefix = '{"digest":"sha256:'
+    with open(path, encoding='utf-8') as f:
+        header = json.loads(f.readline())
+        if header.get('version') != 6 or not isinstance(header.get('theory'), str):
+            errs.append('theory file header %r' % header)
+        for n, line in enumerate(f, 2):
+            line = line.rstrip('\n')
+            if not line.startswith(prefix) or not line.endswith('}'):
+                errs.append('theory file line %d: malformed record' % n)
+                continue
+            digest = line[len('{"digest":"'):len(prefix) + 64]
+            kind, sep, text = line[len(prefix) + 66:-1].partition(':')
+            if line[len(prefix) + 64:len(prefix) + 66] != '",' or not sep:
+                errs.append('theory file line %d: malformed record' % n)
+                continue
+            kind = json.loads(kind)
+            if kind not in ('rules', 'source'):
+                errs.append('theory file line %d: record of kind %r' % (n, kind))
+            if 'sha256:' + hashlib.sha256(text.encode()).hexdigest() != digest:
+                errs.append('theory file line %d: digest does not match' % n)
+            if digest in recs:
+                errs.append('theory file line %d: record %s twice' % (n, digest))
+            recs[digest] = (kind, json.loads(text))
+    return recs
+
+
+def resolve_logs(logs, errs, where):
+    """The events of each log of a log table; a `subst` event gets `s`, its
+    domain as bindings without terms (from `add`/`del` since the previous
+    one of the log)."""
+    out = []
+    for k, lg in enumerate(logs):
+        if not isinstance(lg, dict) or not isinstance(lg.get('ev'), list) \
+                or not set(lg) <= {'base', 'from', 'n', 'ev'} \
+                or ('base' in lg) != ('from' in lg) or ('base' in lg) != ('n' in lg):
+            errs.append('%s log %d: shape' % (where, k))
+            out.append([])
+            continue
+        seq = []
+        if 'base' in lg:
+            b, frm, n = lg['base'], lg['from'], lg['n']
+            if not (isinstance(b, int) and 0 <= b < k and isinstance(frm, int) and isinstance(n, int)
+                    and frm >= 0 and n > 0 and frm + n <= len(out[b])):
+                errs.append('%s log %d: base %r from %r n %r' % (where, k, b, frm, n))
+            else:
+                seq = list(out[b][frm:frm + n])
+        dom = set()
+        for e in seq:
+            if e.get('ev') == 'subst':
+                dom = {key(b['v']) for b in e['s']}
+        doms = {key(b['v']): b['v'] for e in seq if e.get('ev') == 'subst' for b in e['s']}
+        for e in lg['ev']:
+            if isinstance(e, dict) and e.get('ev') == 'subst':
+                if 's' in e or not set(e) <= {'ev', 'add', 'del'}:
+                    errs.append('%s log %d: subst event %r' % (where, k, sorted(e)))
+                add = {key(v): v for v in e.get('add', [])}
+                dl = {key(v) for v in e.get('del', [])}
+                if set(add) & dom or not dl <= dom or (not add and not dl and 'add' in e):
+                    errs.append('%s log %d: subst add/del against the domain' % (where, k))
+                doms.update(add)
+                dom = (dom | set(add)) - dl
+                e = dict(e)
+                e['s'] = [{'v': doms[x]} for x in sorted(dom)]
+            seq.append(e)
+        out.append(seq)
+    return out
+
+
+def decode_app(evs):
+    """The `app` of a `source` event, its `subst` events with `s`."""
+    errs = []
+    return resolve_logs([{'ev': evs}], errs, 'app')[0]
+
+
+def load6(p, d, errs):
+    """A format-6 lemma file as one structure: logs in place of their
+    numbers, the sources of the theory file (those the lemma refers to,
+    numbered as its `sources`, then those they refer to) with their logs,
+    and the rules of its rules record."""
+    import os
+    recs = read_theory_file(os.path.join(os.path.dirname(p) or '.', d['theoryFile']), errs)
+    kind, rules = recs.get(d.get('rules'), (None, None))
+    if kind != 'rules':
+        errs.append('rules record %r missing' % d.get('rules'))
+        rules = {'protocol': [], 'construct': [], 'destruct': []}
+    order = list(d['sources'])
+    ids = {}
+    for dg in order:
+        ids.setdefault(dg, len(ids))
+    if len(ids) != len(order):
+        errs.append('a source twice in sources')
+    srcs = []
+    i = 0
+    while i < len(order):
+        dg = order[i]
+        i += 1
+        kd, rec = recs.get(dg, (None, None))
+        if kd != 'source':
+            errs.append('source record %s missing' % dg)
+            srcs.append({'id': len(srcs), 'goal': None, 'refined': False, 'cases': [], 'pruned': []})
+            continue
+        for r in rec['refs']:
+            if r not in ids:
+                ids[r] = len(order)
+                order.append(r)
+        sid = len(srcs)
+        where = 'source %s' % dg[:15]
+        logs = resolve_logs(rec['logs'], errs, where)
+        relink = lambda x: ids.get(rec['refs'][x]) if isinstance(x, int) and 0 <= x < len(rec['refs']) else ('bad', x)
+        fix_events(logs, relink, rules, errs, where)
+        cases = [{'id': c, 'log': logs[x['log']]} for c, x in enumerate(rec['cases'])]
+        pruned = []
+        for q in rec['pruned']:
+            q = dict(q)
+            q['log'] = logs[q['log']]
+            if q.get('phase') == 'precompute':
+                if 'srcId' in q or 'caseId' in q:
+                    errs.append('%s: precompute entry with srcId/caseId' % where)
+                q['srcId'], q['caseId'] = sid, None
+            elif 'srcId' in q:
+                q['srcId'] = relink(q['srcId'])
+            pruned.append(q)
+        srcs.append({'id': sid, 'goal': rec['goal'], 'refined': rec['refined'], 'cases': cases, 'pruned': pruned})
+    logs = resolve_logs(d['logs'], errs, 'lemma')
+    nsrc = len(d['sources'])
+    relink = lambda x: x if isinstance(x, int) and 0 <= x < nsrc else ('bad', x)
+    fix_events(logs, relink, rules, errs, 'lemma')
+    used = [False] * len(logs)
+
+    def proof(n):
+        if isinstance(n.get('log'), int):
+            used[n['log']] = True
+            n['log'] = logs[n['log']]
+        for q in n.get('pruned', []):
+            if isinstance(q.get('log'), int):
+                used[q['log']] = True
+                q['log'] = logs[q['log']]
+        for c in n.get('cases', []):
+            proof(c['proof'])
+    proof(d['proof'])
+    for q in d['prunedOther']:
+        used[q['log']] = True
+        q['log'] = logs[q['log']]
+    d['sources'] = srcs
+    d['rules'] = rules
+    return d
+
+
+def fix_events(logs, relink, rules, errs, where):
+    """In place: `source` events' srcId through `relink`, their `app`
+    decoded; `node` events' rule index resolved."""
+    seen = set()
+
+    def walk(L):
+        for e in L:
+            if id(e) in seen or not isinstance(e, dict):
+                continue
+            seen.add(id(e))
+            if e.get('ev') == 'source':
+                e['srcId'] = relink(e.get('srcId'))
+                if isinstance(e.get('app'), list):
+                    e['app'] = decode_app(e['app'])
+                    walk(e['app'])
+            elif e.get('ev') == 'node':
+                r = e.get('rule')
+                if isinstance(r, list) and len(r) == 2 and r[0] in rules and isinstance(r[1], int) \
+                        and 0 <= r[1] < len(rules[r[0]]):
+                    e['rule'] = rules[r[0]][r[1]]
+                elif not isinstance(r, dict):
+                    errs.append('%s: node rule %r' % (where, r))
+    for L in logs:
+        walk(L)
+
+
 def main():
     bad_files = 0
     for p in sys.argv[1:]:
         raw = open(p).read()
         d = json.loads(raw)
         errs = []
-        if d.get('version') not in (4, 5):
+        if d.get('version') != 6:
             errs.append('version %r' % d.get('version'))
         if 'proof' not in d:
             print(p.split('/')[-1], 'no proof (%s)' % d.get('reasons', d.get('error')),
                   '' if not errs else errs)
             bad_files += bool(errs)
             continue
-        if '"$src"' in raw or '"$log"' in raw or '"$snap"' in raw:
+        if '"$src"' in raw or '"$log"' in raw or '"$snap"' in raw or '"$unfit"' in raw:
             errs.append('writer reference left')
+        d = load6(p, d, errs)
         # a proof by induction: the header's restrictions, and each case of
         # the root starts with its `induction` event
         induct = d['proof'].get('method') == 'induction'
@@ -1037,45 +1191,16 @@ def main():
                         errs.append('%s: disjImport %r' % (where, ids))
                     else:
                         announced |= {x[1] for x in ids}
-                if ev == 'eqSimp' and isinstance(e.get('id'), int):
-                    if e.get('removed'):
-                        listing.pop(e['id'], None)
-                    elif listing_of(e.get('substs')) is not None:
-                        listing[e['id']] = listing_of(e['substs'])
-                if ev == 'node' and isinstance(e.get('variantsId'), int) and listing_of(e.get('variantSubsts')) is not None:
-                    listing[e['variantsId']] = listing_of(e['variantSubsts'])
-                if ev == 'eqs' and isinstance(e.get('later'), int) and listing_of(e.get('unifiers')) is not None:
-                    listing[e['later']] = listing_of(e['unifiers'])
-                if ev == 'disjImport' and isinstance(e.get('ids'), list):
-                    imported |= {x[1] for x in e['ids'] if isinstance(x, list) and len(x) == 2}
-                if ev == 'rename' and listing:
-                    mp = {key(b[0]): key(b[1]) for b in e.get('map', []) if isinstance(b, list)}
-                    listing = {i: [tuple(sorted((mp.get(v, v), t) for v, t in a)) for a in l]
-                               for i, l in listing.items()}
                 if ev == 'eqDisj':
                     for c in e['conj']:
-                        now = listing_of(c.get('substs')) or []
                         fr = c.get('from')
+                        if set(c) - {'id', 'from'}:
+                            errs.append('%s: eqDisj entry with %s' % (where, sorted(set(c) - {'id', 'from'})))
                         if fr is not None:
                             stats['eqDisj from'] = stats.get('eqDisj from', 0) + 1
-                            if fr != list(range(len(now))):
-                                stats['eqDisj from permuted'] = stats.get('eqDisj from permuted', 0) + 1
-                            if not isinstance(fr, list) or len(fr) != len(now) \
-                                    or not all(isinstance(k, int) for k in fr) or len(set(fr)) != len(fr):
+                            if not isinstance(fr, list) or not all(isinstance(k, int) and k >= 0 for k in fr) \
+                                    or len(set(fr)) != len(fr):
                                 errs.append('%s: eqDisj %r from %r' % (where, c['id'], fr))
-                                continue
-                        if c['id'] in listing:
-                            before = listing[c['id']]
-                            if fr is None:
-                                errs.append('%s: eqDisj %r listed before, without from' % (where, c['id']))
-                            elif any(k >= len(before) or before[k] != a for k, a in zip(fr, now)):
-                                errs.append('%s: eqDisj %r from %r does not fit the last listing' % (where, c['id'], fr))
-                            else:
-                                stats['eqDisj from checked'] = stats.get('eqDisj from checked', 0) + 1
-                        elif c['id'] in imported and fr is None:
-                            errs.append('%s: eqDisj %r imported, without from' % (where, c['id']))
-                    listing = {c['id']: listing_of(c.get('substs')) or [] for c in e['conj']}
-                    imported = set()
                 if ev == 'eqDisj':
                     ids = {c['id'] for c in e['conj']}
                     if snap is not None:
@@ -1121,16 +1246,10 @@ def main():
                 elif ev == 'less' and not e.get('fromCase') and e.get('why') in ('fresh value', 'normal form condition', 'injective facts'):
                     errs.append('%s: less %s without witness' % (where, e['why']))
                 if ev == 'evalAtoms':
-                    if not isinstance(e.get('valuation'), list):
-                        errs.append('%s: evalAtoms without valuation' % where)
+                    if 'valuation' in e or e.get('byLast', True) is not True:
+                        errs.append('%s: evalAtoms with valuation' % where)
                     else:
-                        if not e['valuation']:
-                            stats['evalAtoms without decided atoms'] = stats.get('evalAtoms without decided atoms', 0) + 1
-                        for dv in e['valuation']:
-                            stats['decided atoms'] = stats.get('decided atoms', 0) + 1
-                            bad = valuation_ok(dv)
-                            if bad:
-                                errs.append('%s: evalAtoms valuation: %s' % (where, bad))
+                        stats['evalAtoms'] = stats.get('evalAtoms', 0) + 1
                 if ev in ('last', 'fnegLast', 'lastInjMerge'):
                     stats[ev] = stats.get(ev, 0) + 1
                     bad = last_event_ok(e)
@@ -1185,27 +1304,19 @@ def main():
                         errs.append('%s: rename eliminated not in map' % where)
                 if ev == 'split':
                     stats['splits'] += 1
-                    if not isinstance(e.get('arm'), int):
-                        errs.append('%s: split without arm' % where)
+                    if 'arm' in e or 'substs' in e:
+                        errs.append('%s: split with arm or substs' % where)
                 if ev == 'eqs' and 'later' in e:
                     laters.add(e['later'])
                 if ev == 'eqSimp':
-                    if not e.get('removed'):
+                    if 'kept' in e:
                         kept = e.get('kept')
                         if kept != sorted(set(e.get('from') or [])) or \
                                 set(kept) & {x['k'] for x in e.get('dropped', [])}:
                             errs.append('%s: eqSimp kept %r from %r' % (where, kept, e.get('from')))
-                    if e.get('rule') == 'singleton':
-                        stats['locals'] += 1
-                        loc = e.get('locals')
-                        if not isinstance(loc, list) or \
-                                sorted({key(b) for _, b in loc}) != sorted({key(v) for v in e['new']}):
-                            errs.append('%s: singleton locals %r vs new %r' % (where, loc, e.get('new')))
-                    for dr in e.get('dropped', []):
-                        if dr.get('why') == 'nonNormal' and dr.get('node') is not None:
-                            stats['nonNormal places'] += 1
-                            if not place_ok(dr.get('place')) or not isinstance(dr.get('path'), list):
-                                errs.append('%s: nonNormal drop without place' % where)
+                    if set(e) & {'substs', 'applied', 'locals', 'removed'} or \
+                            any(set(dr) - {'k', 'why'} for dr in e.get('dropped', [])):
+                        errs.append('%s: eqSimp with fields format 6 does not write' % where)
                 if ev == 'eqs' and 'matcher' in e:
                     stats['matchers'] += 1
                     if e['matcher'] is None:
@@ -1261,7 +1372,7 @@ def main():
                 if e.get('ev') == 'source':
                     stats['source events'] += 1
                     keys = set(e)
-                    want = {'ev', 'srcId', 'caseId', 'refinedIdx', 'goal', 'srcGoal', 'inst', 'names', 'app'}
+                    want = {'ev', 'srcId', 'caseId', 'refinedIdx', 'goal', 'inst', 'app'}
                     # `new` from the next revision on: images of `inst` only
                     if 'new' in keys:
                         keys.discard('new')
@@ -1272,8 +1383,7 @@ def main():
                     if keys != want:
                         errs.append('%s: source keys %s' % (where, sorted(keys ^ want)))
                         continue
-                    if check_ref(e['srcId'], e['caseId'], where) and S[e['srcId']]['goal'] != e['srcGoal']:
-                        errs.append('%s: srcGoal is not the goal of the source' % where)
+                    check_ref(e['srcId'], e['caseId'], where)
                     if e['caseId'] is None:
                         errs.append('%s: source event without case' % where)
                     if not app_start(e['app']):

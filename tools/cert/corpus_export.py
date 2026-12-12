@@ -12,7 +12,8 @@ root; lines starting with '#' are comments) this runs
 with a time limit and an address-space limit (a manifest path
 `dir/T+F1+F2.spthy` that is not a file is the configuration of `dir/T.spthy`
 with the flags F1, F2: the prover reads that file with `-D=F1 -D=F2`), and writes a TSV summary with
-one row per lemma: theory, lemma, status, reason, bytes, seconds.
+one row per lemma: theory, lemma, status, reason, bytes (of the lemma file; the theory
+file `<Theory>.theory.jsonl` next to it is shared by the lemma files), seconds.
 
 The prover writes each certificate when its lemma is proved, so a theory
 that is stopped keeps the certificates of the lemmas it finished.
@@ -108,7 +109,9 @@ def run_theory(job):
     src, flags = configuration(src)
     os.makedirs(outdir, exist_ok=True)
     for old in os.listdir(outdir):
-        if old.endswith('.json'):
+        # a theory file (`.theory.jsonl`) holds the records of every lemma
+        # file of the theory: kept when only some lemmas run again
+        if old.endswith('.json') or (old.endswith('.theory.jsonl') and only_lemmas is None):
             os.remove(os.path.join(outdir, old))
     cmd = [args.bin, '--prove', '--derivcheck-timeout=0',
            '--algebra-backend', args.backend,

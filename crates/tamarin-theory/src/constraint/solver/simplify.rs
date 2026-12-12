@@ -80,10 +80,10 @@ fn merge_last_injective_fact_nodes(
     complete_solve(red, result)
 }
 
-/// The certificate's `lastInjMerge` event (see the module documentation of
-/// `cert`): each candidate `(i, j, k)` with the edge `i -> k` of its
-/// injective fact, the place of `j` with that fact, and the order path
-/// `i < j` by which `j` came after `i`; the order path between `j` and `k`
+/// The certificate's `lastInjMerge` event (`docs/certificate-format.md`):
+/// each candidate `(i, j, k)` with the edge `i -> k` of its injective fact
+/// and the place of `j` with that fact (that `j` comes after `i` holds in
+/// the system, for the consumer to find); the order path between `j` and `k`
 /// if one candidate is ordered (the contradiction), and the equations that
 /// the merge solves otherwise, in their order (`[j, k]`).
 fn cert_last_inj_merge(
@@ -112,7 +112,7 @@ fn cert_last_inj_merge(
         let (edge, at) = cert::injective_edge_at(ctx, sys, &rules, &i, &j, &k);
         json!({
             "i": cert::var(&i), "j": cert::var(&j), "k": cert::var(&k),
-            "edge": edge, "at": at, "ij": cert::order_path(sys, adj, &i, &j),
+            "edge": edge, "at": at,
         })
     };
     json!({
@@ -371,8 +371,8 @@ pub(crate) fn non_injective_fact_instances_pairs(
     let ctxt = red.ctx;
     let mut out: Vec<(NodeId, NodeId, serde_json::Value)> = Vec::new();
     // The witness: the edge `(i, c) -> k` of the injective fact, the node
-    // `j` holding an instance with the same tag and first term (`place`),
-    // the ordering `j < k` (and `i < j` for case `"ij"`), as order paths.
+    // `j` holding an instance with the same tag and first term (`place`);
+    // the orderings `j < k` (and `i < j` for case `"ij"`) hold in the system.
     let witness = |case: &str,
                    i: &NodeId,
                    c: usize,
@@ -381,7 +381,7 @@ pub(crate) fn non_injective_fact_instances_pairs(
                    kp: usize,
                    j_rule: &crate::rule::RuleACInst,
                    conflicting: &dyn Fn(&crate::fact::LNFact) -> bool,
-                   ab_adj: &crate::constraint::system::PrebuiltAdj| {
+                   _ab_adj: &crate::constraint::system::PrebuiltAdj| {
         use crate::constraint::solver::cert;
         if !sys.cert_on() {
             return serde_json::Value::Null;
@@ -398,18 +398,14 @@ pub(crate) fn non_injective_fact_instances_pairs(
                     .position(conflicting)
                     .map(|p| serde_json::json!({"conc": p}))
             });
-        let mut w = serde_json::json!({
+        // (the order paths j < k and i < j are for the consumer to find)
+        serde_json::json!({
             "case": case,
             "edge": [cert::var(i), c, cert::var(k)],
             "edgePrem": kp,
             "j": cert::var(j),
             "place": place,
-            "jk": cert::order_path(sys, ab_adj, j, k),
-        });
-        if case == "ij" {
-            w["ij"] = cert::order_path(sys, ab_adj, i, j);
-        }
-        w
+        })
     };
     if ctxt.injective_fact_insts.is_empty() {
         return Ok(out);
