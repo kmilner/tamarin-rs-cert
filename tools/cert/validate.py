@@ -865,9 +865,9 @@ def check_witness(method, w):
     shapes = {
         'non-normal terms': {'node', 'place', 'term', 'subterm', 'rule', 'matcher'},
         'forbidden KD-fact': {'node', 'conc', 'term'},
-        'impossible chain': {'c', 'p', 'start', 'end'},
+        'impossible chain': {'c', 'p', 'start', 'end', 'trueSubterm'},
         'ForbiddenChain': {'c', 'p', 'start', 'ku'},
-        'ForbiddenExp': {'node'},
+        'ForbiddenExp': {'node', 'known'},
         'ForbiddenBP': {'node'},
         'ForbiddenACConstrChain': {'nodes'},
         'incompatible equalities': {'disj'},

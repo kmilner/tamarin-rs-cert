@@ -361,12 +361,16 @@
 //! `"list"`), `"ac"` (an AC symbol that the theory declares; no unit, no
 //! rewrite rules), `"ac-union"` (multiset union, `f` = `"union"`), or
 //! `"ac-builtin"` / `"c-builtin"` (Diffie-Hellman `Mult`, `Xor`, `NatPlus`,
-//! the bilinear `EMap`; a proof that mentions one is outside the
-//! fragment).  An AC application is flattened: `a` has two or more
+//! the bilinear `EMap`; a proof that mentions one other than `Mult` is
+//! outside the fragment).  An AC application is flattened: `a` has two or more
 //! arguments, none of them an application of the same symbol, in Tamarin's
 //! term order.
 //!
 //! Rules.  A rule instance is `{"name", "kind", "prems", "acts", "concs"}`
+//! (and `row` for a rule of Tamarin's Diffie-Hellman intruder rules, the
+//! index of the rule in `data/intruder_variants_dh.spthy`, whose 45 `d_exp`
+//! rules share one name; on the rules of `rules` and the `rule` of a
+//! `node` event, not on a renamed instance)
 //! (facts `{"n": name, "p": persistent, "a": [terms]}`).  `kind` is
 //! `"proto"` for a protocol rule (`name` is its name in the theory, or the
 //! name Tamarin gives a rule it generates, as for a SAPIC process),
@@ -648,8 +652,11 @@
 //! # The fragment
 //!
 //! Outside the fragment.  A log that holds a term with a built-in AC or C
-//! symbol (kind `ac-builtin` or `c-builtin`) makes its certificate one
-//! without a proof (`fragment: false`).  From the event with that term to
+//! symbol (kind `ac-builtin` or `c-builtin`) other than Diffie-Hellman's
+//! `Mult` (exclusive or, natural-number addition, the bilinear `EMap`)
+//! makes its certificate one without a proof (`fragment: false`).
+//! Diffie-Hellman (`exp`, `inv`, `one`, `DH_neutral`, `Mult`) is inside:
+//! its logs are complete.  From the event with that term to
 //! the end of the log (of the proof step, of a source case, or of the
 //! `pruned` entry) the export records no `eqSimp`, no `eqDisj`, no `reason`
 //! of a dead branch, no `unifiers` (`null`) and no `variantSubsts` and
@@ -700,11 +707,20 @@
 //!   `lhs` under them (modulo AC); both `null` if no rule matches.
 //! - `forbidden KD-fact`: `{"node", "conc", "term"}`: the conclusion (index)
 //!   of the node and its term.
-//! - `impossible chain`: `{"c", "p", "start", "end"}`: the unsolved chain
-//!   and the terms of its start and end that no chain can join.
+//! - `impossible chain`: `{"c", "p", "start", "end", "trueSubterm"}`: the
+//!   unsolved chain and the terms of its start and end that no chain can
+//!   join, and Tamarin's `pcTrueSubterm` (every destruction rule is a
+//!   subterm rule; false with Diffie-Hellman's `d_exp`): with it the
+//!   detector compares the root symbol of `end` with the possible root
+//!   symbols of `start`, without it every symbol `end` may have below its
+//!   root (`possibleEndSyms`).
 //! - `forbidden chain` (`ForbiddenChain`): `{"c", "p", "start", "ku"}`: the
 //!   chain, the term at its start and a `KU` node it would need before it.
-//! - `ForbiddenExp`, `ForbiddenBP`: `{"node"}`.
+//! - `ForbiddenExp`: `{"node", "known"}`: the `d_exp` node, and for each
+//!   message variable `v` of the base `g` of its conclusion (`KD(g^c)`, or
+//!   `KD(g)`) `{"v", "node", "path"}`, a node with the action `KU(v)` and
+//!   an order path from it to the `d_exp` node (both `null` if none).
+//! - `ForbiddenBP`: `{"node"}`.
 //! - `ForbiddenACConstrChain`: `{"nodes": [node]}`, the construction nodes
 //!   the detector's fixpoint keeps.
 //! - `incompatible equalities`: `{"disj": id}`, an empty disjunction of the
@@ -1499,9 +1515,7 @@ impl CertLog {
         self.note_listing(&ev);
         let text = event_text(&ev);
         // as `collect_outside` reads a term: `"k"` is the kind of its symbol
-        if !self.outside
-            && (text.contains("\"k\":\"ac-builtin\"") || text.contains("\"k\":\"c-builtin\""))
-        {
+        if !self.outside && outside_builtin_in(&text) {
             self.outside = true;
         }
         self.events.push(text);
@@ -1860,6 +1874,21 @@ pub fn sort_str(s: LSort) -> &'static str {
     }
 }
 
+/// The name of Diffie-Hellman multiplication as a term writes it (kind
+/// `ac-builtin`): inside the fragment, unlike the other built-in AC and C
+/// symbols.
+const DH_MULT: &str = "Mult";
+
+/// Whether an event's text has a built-in AC or C symbol other than
+/// Diffie-Hellman's `Mult` (as `collect_outside` reads a term: `"k"` is the
+/// kind of its symbol; keys are written in sorted order, so `"f"` comes
+/// right before `"k"`).
+fn outside_builtin_in(text: &str) -> bool {
+    text.contains("\"k\":\"c-builtin\"")
+        || text.matches("\"k\":\"ac-builtin\"").count()
+            > text.matches("\"f\":\"Mult\",\"k\":\"ac-builtin\"").count()
+}
+
 pub fn var(v: &LVar) -> Value {
     json!({"n": v.name, "i": v.idx, "s": sort_str(v.sort)})
 }
@@ -1957,13 +1986,58 @@ fn rule_kind_name(r: &RuleACInst) -> (String, String) {
 
 pub fn rule(r: &RuleACInst) -> Value {
     let (kind, name) = rule_kind_name(r);
-    json!({
+    let prems = r.premises.iter().map(fact).collect::<Vec<_>>();
+    let acts = r.actions.iter().map(fact).collect::<Vec<_>>();
+    let concs = r.conclusions.iter().map(fact).collect::<Vec<_>>();
+    let row = dh_row(&kind, &prems, &acts, &concs);
+    let mut out = json!({
         "name": name,
         "kind": kind,
-        "prems": r.premises.iter().map(fact).collect::<Vec<_>>(),
-        "acts": r.actions.iter().map(fact).collect::<Vec<_>>(),
-        "concs": r.conclusions.iter().map(fact).collect::<Vec<_>>(),
+        "prems": prems,
+        "acts": acts,
+        "concs": concs,
+    });
+    if let Some(row) = row {
+        out["row"] = json!(row);
+    }
+    out
+}
+
+/// The rules of Tamarin's `data/intruder_variants_dh.spthy` (the
+/// Diffie-Hellman intruder rules, `mkDhIntruderVariants`), as `rule` writes
+/// their facts, in the order of the file.
+fn dh_rows() -> &'static [(Vec<Value>, Vec<Value>, Vec<Value>)] {
+    static ROWS: OnceLock<Vec<(Vec<Value>, Vec<Value>, Vec<Value>)>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        crate::intruder_variants::IntruderVariantsFile::Dh
+            .fixed_reading()
+            .iter()
+            .map(|r| {
+                (
+                    r.premises.iter().map(fact).collect(),
+                    r.actions.iter().map(fact).collect(),
+                    r.conclusions.iter().map(fact).collect(),
+                )
+            })
+            .collect()
     })
+}
+
+/// `row` of a rule: for a construction or destruction rule of a
+/// Diffie-Hellman symbol, the index of the rule of
+/// `data/intruder_variants_dh.spthy` with the same premises, actions and
+/// conclusions (its 45 `d_exp` rules share one name); `None` for another
+/// rule, or for an instance whose variables were renamed.
+fn dh_row(kind: &str, prems: &[Value], acts: &[Value], concs: &[Value]) -> Option<usize> {
+    let sym = kind
+        .strip_prefix("constr:")
+        .or_else(|| kind.strip_prefix("destr:"))?;
+    if !matches!(sym, "exp" | "inv" | "mult" | "one" | "DH_neutral") {
+        return None;
+    }
+    dh_rows()
+        .iter()
+        .position(|(p, a, c)| p == prems && a == acts && c == concs)
 }
 
 pub fn prem_pos(p: &NodePrem) -> Value {
@@ -2175,6 +2249,7 @@ fn collect_outside(v: &Value, out: &mut Outside<'_>) {
             }
             if let (Some(Value::String(f)), Some(Value::String(k))) = (m.get("f"), m.get("k"))
                 && !matches!(k.as_str(), "free" | "ac" | "ac-union")
+                && !(k == "ac-builtin" && f == DH_MULT)
             {
                 out.reasons
                     .insert(format!("built-in function symbol {f} ({k})"));
@@ -2213,9 +2288,13 @@ fn collect_outside_events(log: &Events, out: &mut Outside<'_>) {
 
 /// [`collect_outside`] of a dropped branch as the file has it.
 fn collect_outside_pruned(p: &Pruned, out: &mut Outside<'_>) {
-    for (_, v) in &p.extra {
-        collect_outside(v, out);
-    }
+    // (as one object: the entry's own `unsupported` is a reason)
+    let extra: serde_json::Map<String, Value> = p
+        .extra
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    collect_outside(&Value::Object(extra), out);
     match p.app {
         Some(app) => {
             for e in p.log.iter().skip(app.base) {
@@ -2997,6 +3076,52 @@ pub(crate) fn union_known(
     Value::Array(out)
 }
 
+/// `known` of a `ForbiddenExp` witness at the `d_exp` node `i`: for each
+/// message variable of the base `g` of its conclusion `KD(g^c)` (or
+/// `KD(g)`), in the order of `frees`, `{"v", "node", "path"}`: the first node
+/// (in Tamarin's `allKUActions` order) with the action `KU(v)` and an order
+/// path from it to `i` (Tamarin's `alwaysBefore`); both `null` if none.
+pub(crate) fn forbidden_exp_known(sys: &crate::constraint::system::System, i: &NodeId) -> Value {
+    let Some(conc) = sys
+        .nodes
+        .iter()
+        .find(|(id, _)| id == i)
+        .and_then(|(_, r)| r.conclusions.first())
+        .and_then(|f| f.terms().first().cloned())
+    else {
+        return Value::Null;
+    };
+    let base = match &conc {
+        Term::App(FunSym::NoEq(s), args) if s.is_exp_sym() && args.len() == 2 => args[0].clone(),
+        _ => conc.clone(),
+    };
+    let adj = sys.build_always_before_adj();
+    let kus = sys.all_ku_actions();
+    let mut out = Vec::new();
+    for v in tamarin_term::lterm::frees(&base) {
+        let vt: LNTerm = Term::Lit(Lit::Var(v));
+        if !tamarin_term::lterm::is_msg_var(&vt) {
+            continue;
+        }
+        let found = kus
+            .iter()
+            .filter(|(_, _, m)| **m == vt)
+            .find_map(|(j, _, _)| {
+                crate::constraint::solver::contradictions::find_path(adj.map(), j, i)
+                    .map(|path| (*j, path))
+            });
+        out.push(match found {
+            Some((j, path)) => json!({
+                "v": var(&v),
+                "node": var(&j),
+                "path": path.iter().map(|s| order_step(sys, s)).collect::<Vec<_>>(),
+            }),
+            None => json!({"v": var(&v), "node": null, "path": null}),
+        });
+    }
+    Value::Array(out)
+}
+
 /// The edge and the place of `j`'s fact of an injective-fact triple
 /// `(i, j, k)`, as Tamarin's `nonInjectiveFactInstances` finds them: the
 /// first edge `i -> k` (in the edge order) out of a conclusion with an
@@ -3146,10 +3271,14 @@ pub fn contradiction_witness(
         }
         Some(Witness::ImpossibleChain { c, p, start, end }) => json!({
             "c": conc_pos(&c), "p": prem_pos(&p), "start": term(&start), "end": term(&end),
+            "trueSubterm": ctx.pc_true_subterm,
         }),
         Some(Witness::ForbiddenChain { c, p, start, ku }) => json!({
             "c": conc_pos(&c), "p": prem_pos(&p), "start": term(&start), "ku": var(&ku),
         }),
+        Some(Witness::Node(n)) if matches!(kind, Contradiction::ForbiddenExp) => {
+            json!({"node": var(&n), "known": forbidden_exp_known(sys, &n)})
+        }
         Some(Witness::Node(n)) => json!({"node": var(&n)}),
         Some(Witness::Nodes(ns)) => json!({"nodes": ns.iter().map(var).collect::<Vec<_>>()}),
         Some(Witness::EmptyDisj(id)) => json!({"disj": id}),
