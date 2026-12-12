@@ -4296,7 +4296,14 @@ impl<'ctx> Reduction<'ctx> {
             );
             let mut union_name = b"_".to_vec();
             union_name.extend_from_slice(UNION_SYM_STRING);
-            for arg_i in &args {
+            // Certificate: the earlier `KU` of each message-variable
+            // component, on the system the goal is solved in (the same for
+            // every case).
+            let known = self
+                .sys
+                .cert_on()
+                .then(|| super::cert::union_known(&self.sys, c, &args));
+            for (k, arg_i) in args.iter().enumerate() {
                 // Build HS `mkDUnionRule args arg_i`:
                 //   Rule (DestrRule "_union" 0 True False [AC Union])
                 //        [kdFact (Union args)] [kdFact arg_i] [] []
@@ -4323,9 +4330,20 @@ impl<'ctx> Reduction<'ctx> {
                 // AC fanout.
                 let mut sys_clone = self.sys.clone();
                 sys_clone.add_node(new_node, ru_inst.clone());
-                sys_clone.cert_emit(
-                    || serde_json::json!({"ev": "unsupported", "what": "chain through a multiset union"}),
-                );
+                sys_clone.cert_emit(|| {
+                    serde_json::json!({
+                        "ev": "chainUnion",
+                        "c": super::cert::conc_pos(c),
+                        "p": super::cert::prem_pos(p),
+                        "j": super::cert::var(&new_node),
+                        "new": [super::cert::var(&new_node)],
+                        "k": k,
+                        "args": args.iter().map(super::cert::term).collect::<Vec<_>>(),
+                        "prems": ru_inst.premises.iter().map(super::cert::fact).collect::<Vec<_>>(),
+                        "concs": ru_inst.conclusions.iter().map(super::cert::fact).collect::<Vec<_>>(),
+                        "known": known.clone(),
+                    })
+                });
                 let sub = Reduction::new_inheriting(self.ctx, sys_clone, self.fresh.next_index());
                 let Some(prem0) = ru_inst.premises.first() else {
                     continue;

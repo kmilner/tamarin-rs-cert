@@ -1917,3 +1917,120 @@ fn chain_filters_name_their_ground() {
     assert_eq!(w["remaining"], 1);
     assert_eq!(w["c"], w["p"]);
 }
+
+/// Certificate export (`chainUnion`): a chain from `KD(z ++ 'c')` has the
+/// direct case and one case per component, each starting with a
+/// `chainUnion` event that names the component and the new node's facts;
+/// `known` gives the earlier `KU(z)` of the variable component and its
+/// order path, or `null` without one.
+#[test]
+fn a_union_chain_has_one_chain_union_case_per_component() {
+    let Some(ctx) = ctx() else { return };
+    use crate::constraint::constraints::{LessAtom, Reason};
+    use crate::constraint::solver::cert::{fact, term, var, CertLog};
+    use crate::fact::{kd_fact, ku_fact};
+    use crate::rule::{IntrRuleACInfo, Rule, RuleInfo};
+    use tamarin_term::function_symbols::AcSym;
+    use tamarin_term::lterm::{pub_term, LSort, LVar};
+    use tamarin_term::term::{f_app_ac, Term};
+    use tamarin_term::vterm::Lit;
+    let node = |n: &str| LVar::new(n, LSort::Node, 0);
+    let msg = |n: &str| -> tamarin_term::lterm::LNTerm {
+        Term::Lit(Lit::Var(LVar::new(n, LSort::Msg, 0)))
+    };
+    let (i, j, k) = (node("i"), node("j"), node("k"));
+    let (z, c_pub) = (msg("z"), pub_term("c"));
+    let u = f_app_ac(AcSym::Union, vec![z.clone(), c_pub.clone()]);
+    let args = match &u {
+        Term::App(_, a) => a.to_vec(),
+        _ => unreachable!(),
+    };
+    for with_ku in [true, false] {
+        let mut sys = System::empty();
+        sys.add_node(
+            i,
+            Rule::new(
+                RuleInfo::Intr(IntrRuleACInfo::IRecv),
+                vec![],
+                vec![kd_fact(u.clone())],
+                vec![],
+            ),
+        );
+        sys.add_node(
+            j,
+            Rule::new(
+                RuleInfo::Intr(IntrRuleACInfo::ISend),
+                vec![kd_fact(msg("y"))],
+                vec![],
+                vec![],
+            ),
+        );
+        if with_ku {
+            sys.add_node(
+                k,
+                Rule::new(
+                    RuleInfo::Intr(IntrRuleACInfo::Coerce),
+                    vec![kd_fact(z.clone())],
+                    vec![ku_fact(z.clone())],
+                    vec![ku_fact(z.clone())],
+                ),
+            );
+            sys.add_less(LessAtom::new(k, i, Reason::Formula));
+        }
+        let (c, p) = ((i, crate::rule::ConcIdx(0)), (j, crate::rule::PremIdx(0)));
+        sys.add_goal(Goal::Chain(c, p));
+        sys.set_cert_log(Some(CertLog::new(None)));
+        let mut r = Reduction::new(&ctx, sys);
+        let out = crate::constraint::solver::goals::solve_goal(&mut r, &Goal::Chain(c, p))
+            .expect("solver operation");
+        let GoalCases::Cases(cases) = out else {
+            panic!("expected cases, got {out:?}")
+        };
+        let mut ks = Vec::new();
+        for b in &cases {
+            let evs: Vec<serde_json::Value> = b
+                .sys
+                .cert_log()
+                .expect("a certificate log")
+                .events()
+                .iter()
+                .map(|e| serde_json::from_str(e).expect("an event is JSON"))
+                .collect();
+            let Some(e) = evs.iter().find(|e| e["ev"] == "chainUnion") else {
+                continue;
+            };
+            let kk = e["k"].as_u64().expect("k") as usize;
+            ks.push(kk);
+            assert_eq!(
+                e["args"],
+                serde_json::json!([term(&args[0]), term(&args[1])])
+            );
+            assert_eq!(e["prems"], serde_json::json!([fact(&kd_fact(u.clone()))]));
+            assert_eq!(
+                e["concs"],
+                serde_json::json!([fact(&kd_fact(args[kk].clone()))])
+            );
+            assert_eq!(e["new"], serde_json::json!([e["j"].clone()]));
+            assert_eq!(e["c"], serde_json::json!([var(&i), 0]));
+            assert_eq!(e["p"], serde_json::json!([var(&j), 0]));
+            let zk = args.iter().position(|a| *a == z).expect("z is a component");
+            let known = &e["known"];
+            assert_eq!(known.as_array().map(Vec::len), Some(1), "{known}");
+            assert_eq!(known[0]["k"], serde_json::json!(zk));
+            if with_ku {
+                assert_eq!(known[0]["node"], var(&k));
+                assert_eq!(known[0]["path"][0]["from"], var(&k));
+                assert_eq!(known[0]["path"][0]["to"], var(&i));
+            } else {
+                assert_eq!(known[0]["node"], serde_json::Value::Null);
+                assert_eq!(known[0]["path"], serde_json::Value::Null);
+            }
+            assert!(
+                !evs.iter().any(|e| e["ev"] == "unsupported"),
+                "no unsupported event: {evs:?}"
+            );
+        }
+        ks.sort();
+        assert_eq!(ks, vec![0, 1], "one case per component");
+    }
+}

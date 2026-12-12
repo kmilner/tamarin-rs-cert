@@ -124,7 +124,7 @@ def instance(unifier, chosen):
     return True
 
 NEW_EVENTS = {'exploitFr', 'exploitIn', 'exploitKU', 'requiresKU',
-              'kdPremise', 'fex', 'node', 'eqSimp'}
+              'kdPremise', 'fex', 'node', 'eqSimp', 'chainUnion'}
 
 sys.setrecursionlimit(1000000)
 
@@ -294,6 +294,8 @@ def chain_steps(entries, required, out, where):
                     st.add('direct')
                 elif ev == 'node':
                     st.add(nx['rule']['name'])
+                elif ev == 'chainUnion':
+                    st.add(('union', nx.get('k'), len(nx.get('args') or [])))
                 else:
                     st.add('event:' + str(ev))
             elif q is not None and isinstance(q.get('candidate'), dict):
@@ -313,6 +315,15 @@ def chain_steps(entries, required, out, where):
         have = set(st)
         if '*' in have:
             have |= required
+        unions = {x for x in st if isinstance(x, tuple)}
+        if unions:
+            # a union chain: the direct edge and one case per component
+            n = {x[2] for x in unions}
+            want = {('union', k, x) for x in n for k in range(x)} if len(n) == 1 else {'one args'}
+            missing = ({'direct'} | want) - have
+            if missing:
+                out.setdefault('missing', []).append((where, sorted(map(str, missing)), sorted(map(str, st))))
+            continue
         missing = ({'direct'} | required) - have
         if missing:
             out.setdefault('missing', []).append((where, sorted(missing), sorted(st)))
@@ -404,6 +415,36 @@ def path_ok(path, a, b):
     if path[0]['from'] != a or path[-1]['to'] != b:
         return False
     return all(step_ok(st) for st in path) and all(x['to'] == y['from'] for x, y in zip(path, path[1:]))
+
+
+def chain_union_bad(e):
+    """The shape of a `chainUnion` event: the node's facts are `KD` of the
+    union of `args` and of component `k`; `known` has one entry per message
+    variable component, its path (if any) from `node` to the chain's start."""
+    want = {'ev', 'c', 'p', 'j', 'new', 'k', 'args', 'prems', 'concs', 'known'}
+    if set(e) != want:
+        return 'keys %s' % sorted(set(e) ^ want)
+    args, k = e['args'], e['k']
+    if not isinstance(args, list) or len(args) < 2 or not isinstance(k, int) or not 0 <= k < len(args):
+        return 'k/args'
+    if any(isinstance(a, dict) and a.get('f') == 'union' for a in args):
+        return 'a component is a union'
+    kd = lambda t: {'n': 'KD', 'p': True, 'a': [t]}
+    if e['prems'] != [kd({'f': 'union', 'k': 'ac-union', 'a': args})]:
+        return 'prems'
+    if e['concs'] != [kd(args[k])]:
+        return 'concs'
+    if e['new'] != [e['j']]:
+        return 'new'
+    mv = [i for i, a in enumerate(args) if isinstance(a, dict) and set(a) == {'v'} and a['v'].get('s') == 'msg']
+    if [x.get('k') for x in e['known']] != mv:
+        return 'known components'
+    for x in e['known']:
+        if (x['node'] is None) != (x['path'] is None):
+            return 'known node/path'
+        if x['node'] is not None and (x['node'] == e['c'][0] or not path_ok(x['path'], x['node'], e['c'][0])):
+            return 'known path'
+    return None
 
 
 def inst_formula(f, inst, depth=0):
@@ -1169,6 +1210,15 @@ def main():
                                         or len({key(b['t']) for b in x['renaming']}) != len(x['renaming']):
                                     stats['renamings not injective on variables'] = \
                                         stats.get('renamings not injective on variables', 0) + 1
+                if ev == 'chainUnion':
+                    bad = chain_union_bad(e)
+                    if bad:
+                        errs.append('%s: chainUnion %s' % (where, bad))
+                    stats['chainUnion'] = stats.get('chainUnion', 0) + 1
+                    nw = sum(x['node'] is None for x in e['known'] or [])
+                    if nw:
+                        stats['chainUnion var components without KU'] = \
+                            stats.get('chainUnion var components without KU', 0) + nw
                 if ev in NEW_EVENTS and not isinstance(e.get('new'), list):
                     errs.append('%s: %s without new' % (where, ev))
                 if ev == 'eqs' and isinstance(e.get('k'), int) and e.get('chosen') is not None \

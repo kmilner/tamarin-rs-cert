@@ -33,6 +33,7 @@ def vars_of(t, out):
 # variable of the path before must be in the event's `new` (next revision).
 PAYLOAD = {
     'node': lambda e: [e.get('inst'), e.get('id')],
+    'chainUnion': lambda e: [e.get('j'), e.get('prems'), e.get('concs')],
     'exploitFr': lambda e: [e.get('j')],
     'exploitIn': lambda e: [e.get('j')],
     'exploitKU': lambda e: [e.get('vk')],

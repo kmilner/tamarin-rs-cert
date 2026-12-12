@@ -38,3 +38,6 @@ crates/tamarin-theory/examples/probe_*.rs
 
 # ripgrep-only ignore rules
 .rgignore
+
+# Python bytecode of the certificate tools
+tools/cert/__pycache__/

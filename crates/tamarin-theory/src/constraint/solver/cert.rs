@@ -233,9 +233,10 @@
 //! extension of the chain at conclusion `c` by destructor `rule` (a rule
 //! reference as in `node`; its first premise is the one the edge would
 //! enter), or `{"extensions": c}` for every extension at `c`.  So every
-//! chain step covers the direct edge and every rule of `rules.destruct`:
+//! chain step covers the direct edge and every rule of `rules.destruct`
+//! (at a multiset union: every component, see `chainUnion`):
 //! each is the first event of a branch after the `solveGoal`
-//! (`chainDirect`, or a `node` with the destructor), whether that branch
+//! (`chainDirect`, a `node` with the destructor, or `chainUnion`), whether that branch
 //! became a case, a later step's branch or an entry, or the `candidate` of
 //! an entry that ends at the `solveGoal`.  These are
 //! the only filters of a candidate in the solving of a goal: a premise,
@@ -292,6 +293,28 @@
 //! event can list one of them as new.  Likewise for the variables that a
 //! `restrict` event drops.
 //!
+//! `chainUnion` — `{"c", "p", "j", "new", "k", "args", "prems", "concs",
+//! "known"}`: the first event of a case of a chain step `c ~~> p` whose
+//! conclusion is `KD(t1 ++ .. ++ tn)` (Tamarin's `solveChain`, union arm).
+//! Such a step does not consult `rules.destruct`: besides the direct edge
+//! it has one case per component, in which the new node `j` (the same in
+//! every case of the step; `new` = `[j]`) is the instance of Tamarin's
+//! `mkDUnionRule args t_k`, with premise `prems` = `[KD(t1 ++ .. ++ tn)]`
+//! (the conclusion at `c` itself, so no unification) and conclusion
+//! `concs` = `[KD(t_k)]`, no action, and no variable that is not the
+//! system's.  `args` are the components `t1, .., tn` (flattened, in
+//! Tamarin's order, duplicates kept), the same in every case, and `k` the
+//! index of this case's component.  The events of the case follow: the edge
+//! from `c` into premise 0 of `j` and the chain `(j, 0) ~~> p` (as after a
+//! `chainExt`).  `known` lists, for each component that is a message
+//! variable, in order, `{"k", "node", "path"}`: a node `node` other than
+//! `c`'s with the action `KU(t_k)` (an unsolved action goal or a node's
+//! action) and an order path `path` (as in `less`) from it to `c`'s node,
+//! in the system the step starts from; both `null` if the system has none.
+//! Tamarin does not require one: it leaves a union chain unsolved only when
+//! every component is a message variable with such an action (reflexively:
+//! at `c`'s node or before), and otherwise solves it whatever `known` is.
+//!
 //! New variables.  Every event whose step introduces variables lists them
 //! in `new`, as the solver draws them (from its fresh counter, or by
 //! renaming a rule away from the system).  A variable that an event lists
@@ -310,6 +333,7 @@
 //!   node (a premise solved by a protocol or construction rule, `premCase`,
 //!   and the extension of a chain, `chainExt`; not for an action goal,
 //!   whose node is a variable of the system already);
+//! - `chainUnion`: the node `j`;
 //! - `eqSimp`: the variables of `factor` that the pass drew: the free
 //!   variables that `freshToFree` gives the local variables of a singleton
 //!   (the variables a unifier or a variant introduces become variables of
@@ -848,8 +872,7 @@
 //! true`, and then `sources`, `proof` and `prunedOther` as for a proof in
 //! the fragment.  The leaves and `pruned` entries of the unsupported
 //! contradictions are the ones above, with `unsupported`.  Every other
-//! reason (an AC or C symbol with rewrite rules, subterm atoms, a chain
-//! through a multiset union, ...) still gives a certificate without a
+//! reason (an AC or C symbol with rewrite rules, subterm atoms, ...) still gives a certificate without a
 //! proof.  Without the option, or for a proof in the fragment, the file is
 //! the same as without it (no `forced`).  (A proof by induction needs no
 //! forcing: the events below cover the method and the rules of the last
@@ -2920,6 +2943,42 @@ pub(crate) fn order_path(
         Some(path) => Value::Array(path.iter().map(|s| order_step(sys, s)).collect()),
         None => Value::Null,
     }
+}
+
+/// `known` of a `chainUnion` event: for each component of `args` that is a
+/// message variable, in order, `{"k", "node", "path"}` with `node` the
+/// first node (in Tamarin's `allKUActions` order) other than the chain's
+/// start `c` that has the action `KU(args[k])` and an order path from it to
+/// `c`, and `path` that path; both `null` if there is none.
+pub(crate) fn union_known(
+    sys: &crate::constraint::system::System,
+    c: &NodeConc,
+    args: &[LNTerm],
+) -> Value {
+    let adj = sys.build_always_before_adj();
+    let kus = sys.all_ku_actions();
+    let mut out = Vec::new();
+    for (k, a) in args.iter().enumerate() {
+        if !tamarin_term::lterm::is_msg_var(a) {
+            continue;
+        }
+        let found = kus
+            .iter()
+            .filter(|(j, _, m)| *m == a && *j != c.0)
+            .find_map(|(j, _, _)| {
+                crate::constraint::solver::contradictions::find_path(adj.map(), j, &c.0)
+                    .map(|path| (*j, path))
+            });
+        out.push(match found {
+            Some((j, path)) => json!({
+                "k": k,
+                "node": var(&j),
+                "path": path.iter().map(|s| order_step(sys, s)).collect::<Vec<_>>(),
+            }),
+            None => json!({"k": k, "node": null, "path": null}),
+        });
+    }
+    Value::Array(out)
 }
 
 /// An atom over terms (the system's atoms, as the valuation reads them).
