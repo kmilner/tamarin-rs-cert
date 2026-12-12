@@ -261,6 +261,8 @@ def main():
                          '(in manifest order); a line on stderr says when they are all done')
     ap.add_argument('extra', nargs='*', help='further prover arguments (after --)')
     args = ap.parse_args()
+    # the prover runs in each theory's directory: paths must not be relative
+    args.out, args.bin, args.root = (os.path.abspath(x) for x in (args.out, args.bin, args.root))
     args.workers = min(args.workers, 4)
 
     theories = []
