@@ -999,9 +999,8 @@ impl System {
         if !self.cert_store_detail() || self.content.eq_store.is_false() {
             return;
         }
-        let conj = crate::constraint::solver::cert::disjunctions(&self.content.eq_store);
         if let Some(log) = self.cert.as_mut() {
-            log.sync_disj(conj);
+            log.sync_store(&self.content.eq_store);
         }
     }
 

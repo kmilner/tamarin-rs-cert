@@ -105,6 +105,8 @@ pub enum Subcommand {
     Test,
     /// Internal parser-backed dependency manifest used by test harnesses.
     InputManifest,
+    /// Package previously exported evidence as a standalone Lean module.
+    AssembleCertificate,
 }
 
 /// `--image-format`: the interactive graph image format (HS
@@ -449,8 +451,8 @@ struct BatchOpts {
           value_parser = clap::value_parser!(u8).range(0..=3), default_value_t = 2)]
     graph_simplification: u8,
 
-    /// Write a proof certificate for every all-traces lemma proved in this
-    /// run to DIR/<theory>.<lemma>.json (default: $TAMARIN_CERT_DIR)
+    /// Write certificates of proved all-traces and refuted exists-trace
+    /// lemmas to DIR/<theory>.<lemma>.json (default: $TAMARIN_CERT_DIR)
     #[arg(long = "cert-dir", value_name = "DIR")]
     cert_dir: Option<String>,
 
@@ -569,6 +571,13 @@ enum Cmd {
         /// Accepted for compatibility; ignored
         #[arg(value_name = "FILES")]
         files: Vec<String>,
+    },
+
+    /// Assemble a Lean certificate from the reader's plan and existing exports.
+    #[command(hide = true)]
+    AssembleCertificate {
+        #[arg(value_name = "PLAN.json")]
+        plan: String,
     },
 
     /// Print parser-selected source and oracle inputs as tagged TSV.
@@ -827,6 +836,10 @@ pub fn parse_args(raw: &[String]) -> Result<Args, clap::Error> {
         Some(Cmd::Test { files }) => {
             args.subcommand = Subcommand::Test;
             args.in_files = files;
+        }
+        Some(Cmd::AssembleCertificate { plan }) => {
+            args.subcommand = Subcommand::AssembleCertificate;
+            args.in_files = vec![plan];
         }
         Some(Cmd::InputManifest { file }) => {
             args.subcommand = Subcommand::InputManifest;

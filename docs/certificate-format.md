@@ -1,10 +1,10 @@
-# Proof certificates, format 6
+# Proof certificates, format 7
 
 A certificate records how Tamarin's constraint solver proved one lemma. It
 contains the proof tree and, for every step of the tree, a log of the
 solver's rule applications. A checker can then rebuild each constraint
 system and justify each step on its own terms, without running Tamarin.
-This document specifies format 6, the only format it covers.
+This document specifies format 7, the only format it covers.
 
 **Conventions.** MUST, MUST NOT and MAY are used as in RFC 2119.
 
@@ -47,9 +47,10 @@ Key order inside an object is not significant.
 
 **Conformance and test vectors.** `tools/cert/validate.py` checks
 certificates against this document using only the files (it does not depend
-on the exporter that wrote them). `tools/cert/fixtures/` holds small
-theories with their format-6 certificates (lemma files and theory file) as
-test vectors: `validate.py tools/cert/fixtures/*/*.json` accepts them.
+on the exporter that wrote them). The `.spthy` files under
+`tools/cert/fixtures/` provide small inputs. Generate fresh exports with
+`--cert-dir` before running the validator. The archived JSON examples
+and `expand6.py` describe the previous format.
 
 ---
 
@@ -66,12 +67,12 @@ An export of the lemmas of theory `T` produces three kinds of file:
 A lemma whose proof is inside the fragment (§9) has this lemma file:
 
 ```
-{"version": 6, "backend", "theory", "lemma",
+{"version": 7, "backend", "theory", "lemma",
  "fragment"?: false, "reasons"?: [string], "forced"?: true,
  "restrictions"?: [{"name", "safety"}],
  "theoryFile": "T.theory.jsonl",
  "rules": "sha256:<hex>", "sources": ["sha256:<hex>"],
- "logs": [log], "proof": node, "prunedOther": [pruned]}
+ "logs": table, "proof": node, "prunedOther": [pruned]}
 ```
 
 The fields are as follows.
@@ -85,7 +86,7 @@ The fields are as follows.
   - `srcId` of a `source` event;
   - `srcId` of a `pruned` entry.
 - `logs` is the lemma file's log table (§1.4). Every `"log": k` and every
-  node `log` that is an integer is an index into this table.
+  node `log` is an index into `entries` in this table.
 - `proof` is the root proof node (§4).
 - `prunedOther` holds the entries for source cases that did not fit the
   goal they were applied to in the proof (§5). Proof nodes refer to them by
@@ -103,7 +104,7 @@ If the exporter could not replay the proof, it writes
 
 The theory file is a JSON Lines file.
 
-- **Line 1** is the header `{"version": 6, "theory": "T"}`.
+- **Line 1** is the header `{"version": 7, "theory": "T"}`.
 - **Every other line** is a record, in one of two forms:
   - `{"digest": "sha256:<hex>", "rules": R}`
   - `{"digest": "sha256:<hex>", "source": S}`
@@ -149,7 +150,7 @@ A source record has this shape:
 
 ```
 S = {"goal", "refined": bool, "refs": ["sha256:<hex>"],
-     "logs": [log], "cases": [{"log": k}], "pruned": [pruned]}
+     "logs": table, "cases": [{"log": k}], "pruned": [pruned]}
 ```
 
 - `goal` is the generic goal (§3.8).
@@ -188,12 +189,30 @@ case, to the cases of pass n.
 
 ### 1.4 Logs
 
-A log is a list of events (§6). A log table holds logs in one of two forms:
+A log table belongs to one lemma file or one source record. Numbering
+starts at zero in each table. All four arrays are required, even when empty.
 
 ```
-log = {"ev": [event]}
-    | {"base": b, "from": i, "n": m, "ev": [event]}      (b < own index)
+table = {"entries": [log], "events": [event], "vars": [var], "unifiers": [[substitution]]}
+log   = {"ev": [event_index]}
+      | {"base": b, "from": i, "n": m, "ev": [event_index]}   (b < own index)
 ```
+
+An event index selects one element of `events`. A repeated index denotes
+another occurrence of the same event. It has the substitution domain of
+its own position in the reconstructed sequence. Each index MUST refer
+to an existing element in its table. Expand the following fields before
+interpreting events, including inside the `app` of a `source` event:
+
+- In `rename.eliminated`, `rename.map`, `source.new` and `source.inst`,
+  a variable can be a literal or its index into `vars`. A mapping remains
+  a pair. Identity includes the name, index and sort.
+- In an `eqs` event, `unifiers` can be an inline array or an index into
+  the table's `unifiers`. Preserve order because `k` selects an arm.
+- In the same event, the integer zero in `eqs` or `chosen` repeats the
+  array in `posed` or `free`, respectively. An empty array is literal.
+
+The two forms of a log entry have the following semantics.
 
 - The second form denotes events `i .. i+m-1` of the resolved log `b`,
   followed by `ev`.
@@ -227,7 +246,7 @@ as deltas against earlier events, and they carry over differently:
 
 | field | indexes into |
 |---|---|
-| `"log": k`, node `log` | `logs` of the same file or record |
+| `"log": k`, node `log` | `logs.entries` of the same file or record |
 | `srcId` in a lemma file | `sources` |
 | `srcId` in a source record | `refs` of that record |
 | `caseId` | `cases` of the source record named by `srcId` |
@@ -592,7 +611,8 @@ current premise.
 
 ## 5. Pruned entries
 
-A pruned entry records a branch the solver dropped:
+A pruned entry records one or more branches the solver dropped. A chain
+marker can stand for several candidates at the same goal.
 
 ```
 {"why", "log": k, "phase"?: "precompute"|"apply", "srcId"?, "caseId"?, ...}
@@ -604,7 +624,7 @@ A pruned entry records a branch the solver dropped:
 |---|---|---|
 | a node's `pruned` | absent, or `apply` if the step applied a source case (the last one) | the step's log up to the drop |
 | `prunedOther`, and `apply` entries of a source record | `apply` | only the events after the case's log, as `app` |
-| `precompute` entries of a source record | `precompute` (`caseId` absent) | the whole branch from the `solveGoal` of the generic goal |
+| `precompute` entries of a source record | `precompute` (`caseId` absent) | from the generic goal's `solveGoal` through the drop or the chain marker's `solveGoal` |
 
 The values of `why`, with the solver rule each stands for:
 
@@ -654,14 +674,28 @@ The values of `why`, with the solver rule each stands for:
     omitting identities.
   - HS: `S/Sources.hs` `removeRedundantCases`. RS: `s/sources.rs`
     `remove_redundant_cases`, `prune_redundant`.
-- **`forbiddenEdge`**, **`illegalCoerce`**, **`openChain`**: a candidate
-  for a chain goal that a filter dropped before it became a case.
-  - `log` ends at the chain's `solveGoal`.
-  - `candidate` is one of:
+- **`deadChain`** groups immediate unification failures at a chain goal
+  during source precomputation. The entry has `"phase": "precompute"`,
+  and `log` ends at that chain's `solveGoal`.
+  - Each omitted branch tries the direct edge or one destructor extension.
+    Its single edge fails immediately with a dead `eqs` event, reason
+    `noUnifier` and an empty list of unifiers.
+  - The exporter MAY share one marker for failures with the same log
+    prefix through that `solveGoal`. It keeps explicit branches for splits,
+    disjunction changes, and failures during source application. RS also
+    keeps the full `eqStore` entries with `--cert-snapshots`.
+  - See HS `S/Goals.hs` `solveChain`, RS `s/reduction.rs` `solve_chain_goal`
+    and `s/cert.rs` `ChainStage`, `CertLog::prune_with`.
+- **`forbiddenEdge`**, **`illegalCoerce`**, **`openChain`** identify a
+  filter that dropped one or more candidates at a chain goal before they
+  became cases. The log ends at the chain's `solveGoal`.
+  - The exporter MAY include `candidate` and `witness` together for
+    diagnostics. RS includes them with `--cert-snapshots`.
+  - The optional `candidate` takes one of these forms.
     - `{"edge": [c, p]}`;
     - `{"rule": rule, "c", "prem": 0}` (the rule written out, §3.4);
     - `{"extensions": c}`.
-  - Each filter's `witness`:
+  - The optional `witness` depends on the filter.
     - `forbiddenEdge`: `{"clause", "c", "p"}`, where `clause` is one of
       `dExp`, `dPmult`, `dPmultEmap`, `lastApplication`, `ndc`. HS:
       `S/Goals.hs` `solveChain`, local `forbiddenEdge`.
@@ -678,12 +712,12 @@ The values of `why`, with the solver rule each stands for:
   - HS: `S/Goals.hs` `solvePremise`, `solveAction` (`disjunctionOfList`
     of an empty list). RS: `s/reduction.rs` `cert_no_rule`.
 
-A chain step covers the direct edge and every rule of `rules.destruct`, or
-every component at a multiset union (`chainUnion`). Each candidate is
-accounted for in exactly one way:
-
-- it is the first event of a branch after the `solveGoal`;
-- or it is the `candidate` of an entry.
+A consumer MUST check the direct edge and every rule of `rules.destruct`,
+or every component at a multiset union (`chainUnion`). It reconstructs the
+candidates from the system at the chain's `solveGoal`. For each candidate
+without an explicit branch the consumer MUST establish that a filter
+applies or that the edge has no unifier. Neither a marker nor its optional
+diagnostic fields justify discarding a candidate on their own.
 
 Candidates whose tag or arity cannot unify are skipped silently. This holds
 for premise, action and chain candidates alike.
@@ -1334,7 +1368,7 @@ consumer MUST NOT accept such a certificate as a proof.
 
 ---
 
-## 11. Producing format 6 from the Haskell prover
+## 11. Producing format 7 from the Haskell prover
 
 This section lists what an exporter built on `tamarin-prover` would need.
 Some events need solver-internal information that Haskell does not readily
@@ -1373,7 +1407,7 @@ Two facts shape every entry:
 | `fatom` / `fall` ground (`injective facts`) | the case, the fact, the behaviour, the nodes, the premises, and the argument or width | `S/Simplify.hs` `simpInjectiveFactEqMon`; `InjFacts.hs` `trimmedPairTerms` | The rule inserts the implied formulas directly, so the matched pair and the behaviour are local. |
 | `formulaNorm` | each stored formula before and after substitution and normalisation | `S/Reduction.hs` `substSystem` (`substPart sFormulas`, …) | `substPart` maps `apply` over the stored set, which re-normalises and deduplicates. The pairing of old and new is lost. |
 | `fconj`, `fdisj`, `fatom`, `fall`, `fneg*`, `fex` | the decomposition steps of a formula insertion, including new variables | `S/Reduction.hs` `insertFormula` (local `insert'`) | The steps are recursive calls with no record. `fex` draws its variables with `freshLVar` in `FreshT`. |
-| dropped candidates `forbiddenEdge`, `illegalCoerce`, `openChain`; `noRule`; `clash` | which candidate was dropped by which filter, its witness, and the shape mismatch | `S/Goals.hs` `solveChain` (local `forbiddenEdge`, `illegalCoerce`, `contradictoryIf (isMsgVar m)`), `solvePremise`, `solveAction`; `S/Reduction.hs` `solveFactEqs`, `solveRuleEqs`, `solveListEqs` | All are `contradictoryIf` on a `Bool`, or an empty `disjunctionOfList`, so the dropped branch vanishes. `forbiddenEdge` does not report which clause held. |
+| dropped candidates `forbiddenEdge`, `illegalCoerce`, `openChain`, `deadChain`, `noRule`, `clash` | the chain goal, filter or immediate failure, optional candidate and witness, and the shape mismatch | `S/Goals.hs` `solveChain` (local `forbiddenEdge`, `illegalCoerce`, `contradictoryIf (isMsgVar m)`), `solvePremise`, `solveAction`; `S/Reduction.hs` `solveFactEqs`, `solveRuleEqs`, `solveListEqs` | All are `contradictoryIf` on a `Bool`, or an empty `disjunctionOfList`, so the dropped branch vanishes. `forbiddenEdge` does not report which clause held. |
 | `node` (`inst`, `new`, `rule` index, `variantSubsts`, `variantsId`) | the rule chosen, its fresh instance, and its variants as a listed disjunction | `S/Reduction.hs` `labelNodeId` (`importRule` = `someRuleACInst` under `evalBindT`), `solveRuleConstraints`; `EqStore.hs` `addRuleVariants` | The choice is `disjunctionOfList rules`, which carries no index, so the rule must be found again by equality. The renaming is discarded by `evalBindT`. The variants' `Set` order has the same problem as `unifiers`. |
 | `new` lists in general, and `exploit*`, `requiresKU`, `kdPremise`, `chainUnion`, `fnegLast` | the variables each step draws | `LTerm.hs` `freshLVar` via `MonadFresh` (called from `labelNodeId`/`exploitPrem`, `insertAction`, `solvePremise`, `solveChain`, `insertFormula`) | No event is attached to a draw. The only alternative is to diff free variables around every sub-step, and the sub-steps interleave. |
 | `less` (`why`, written only on change) | each insertion that changes the less store | `S/Reduction.hs` `insertLess` (`S.insert`, whose `Eq` ignores the reason); `S/Simplify.hs` `freshOrdering`, `exploitUniqueMsgOrder`, `addNonInjectiveFactInstances` | `insertLess` cannot tell whether the set changed. Because `Eq LessAtom` ignores the reason, a reason update is invisible. |

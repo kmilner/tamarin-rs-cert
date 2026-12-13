@@ -807,6 +807,20 @@ impl ProverSession {
         &self.template_ctx
     }
 
+    /// Replay completed proofs against the same theory and solver settings.
+    /// The replay's source cache is populated only when a certificate needs
+    /// a source. All certificates of the batch share those derivations.
+    pub fn for_certificate_replay(&self, snapshots: bool) -> Self {
+        let mut ctx = (*self.template_ctx).clone();
+        ctx.cert = Some(crate::constraint::solver::cert::CertSession::with_snapshots(snapshots));
+        ctx.show_saturation_steps = false;
+        Self {
+            template_ctx: Arc::new(ctx),
+            source_cache: SourceCache::default(),
+            ..self.clone()
+        }
+    }
+
     /// The certificate-export state of the session, when it exports.
     pub fn cert_session(&self) -> Option<&crate::constraint::solver::cert::CertSession> {
         self.template_ctx.cert.as_deref()

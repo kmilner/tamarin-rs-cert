@@ -319,10 +319,11 @@ pub(crate) fn initial_source_cases(
     use crate::constraint::constraints::Goal;
     use crate::constraint::solver::reduction::{GoalCases, Reduction};
 
-    let sink = ctx
-        .cert
-        .as_ref()
-        .map(|_| crate::constraint::solver::cert::CertSink::new());
+    let sink = ctx.cert.as_ref().map(|_| {
+        crate::constraint::solver::cert::CertSink::for_source(
+            crate::constraint::solver::cert::snapshots(ctx),
+        )
+    });
     let cert = |sink: Option<Arc<crate::constraint::solver::cert::CertSink>>| {
         sink.map(|sink| crate::constraint::solver::cert::SourceCert::initial(false, &sink))
     };
@@ -621,9 +622,11 @@ fn refine_one_source(
     // Certificate export: the branches this pass drops are recorded with the
     // source it computes.
     let cert = src.cert();
-    let sink = cert
-        .as_ref()
-        .map(|_| crate::constraint::solver::cert::CertSink::new());
+    let sink = cert.as_ref().map(|_| {
+        crate::constraint::solver::cert::CertSink::for_source(
+            crate::constraint::solver::cert::snapshots(ctx),
+        )
+    });
     let all_cases = src.cases_take();
     let seed = source_fresh_seed(&src, &all_cases);
     const LARGE_SOURCE: usize = 8;
@@ -1222,23 +1225,18 @@ fn apply_source(
                             }
                         });
                     }
-                    serde_json::json!({
-                        "ev": "source",
-                        "srcId": crate::constraint::solver::cert::source_ref(app.src),
-                        "caseId": app.case,
-                        "refinedIdx": refined_idx,
-                        "goal": crate::constraint::solver::cert::goal(live_goal),
-                        "srcGoal": crate::constraint::solver::cert::goal(&source.goal),
-                        "inst": crate::constraint::solver::cert::var_pairs(
-                            inst.iter().map(|(a, b)| (a, b))
-                        ),
-                        "app": events,
-                        "new": new
-                            .iter()
-                            .map(crate::constraint::solver::cert::var)
-                            .collect::<Vec<_>>(),
-                        "names": [case_name_list_to_string(&name)],
-                    })
+                    use super::cert;
+                    use serde_json::Value;
+                    cert::object([
+                        ("ev", "source".into()),
+                        ("srcId", cert::source_ref(app.src)),
+                        ("caseId", app.case.into()),
+                        ("refinedIdx", refined_idx.into()),
+                        ("goal", cert::goal(live_goal)),
+                        ("inst", cert::var_pairs(inst.iter().map(|(a, b)| (a, b)))),
+                        ("app", Value::Array(events)),
+                        ("new", Value::Array(new.iter().map(cert::var).collect())),
+                    ])
                 }
                 None => serde_json::json!({
                     "ev": "unsupported",

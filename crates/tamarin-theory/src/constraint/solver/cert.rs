@@ -10,19 +10,19 @@
 //!
 //! # Format
 //!
-//! The files are certificate format version 6, specified in
+//! The files are certificate format version 7, specified in
 //! `docs/certificate-format.md` (at the root of this repository), which is
 //! the reference for every event, record and witness this module and the
 //! solver write; it cites, for each, the Tamarin (Haskell) function whose
 //! step it records and the function here that writes it.  In short:
 //!
-//! - a lemma file `<Theory>.<lemma>.json`: `{"version": 6, "backend",
+//! - a lemma file `<Theory>.<lemma>.json`: `{"version": 7, "backend",
 //!   "theory", "lemma", "theoryFile", "rules", "sources", "logs", "proof",
 //!   "prunedOther"}` (or `"fragment": false` and `reasons`), where `rules`
 //!   and `sources` are digests of records of the theory file and every
 //!   `log` is an index into `logs`;
 //! - a theory file `<Theory>.theory.jsonl` shared by the theory's lemma
-//!   files: a header `{"theory", "version": 6}`, then records
+//!   files: a header `{"theory", "version": 7}`, then records
 //!   `{"digest": "sha256:..", "rules": ..}` / `{"digest", "source": ..}`,
 //!   each digest the SHA-256 of the record's text as written
 //!   ([`store_theory_records`]);
@@ -32,8 +32,7 @@
 //!   needs are not written ([`shape`]).
 //!
 //! `tools/cert/validate.py` checks a certificate against the specification
-//! (independently of this exporter); `tools/cert/expand6.py` expands one and
-//! compares it with the event stream of the previous format.
+//! (independently of this exporter).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +51,7 @@ use crate::guarded::Guarded;
 use crate::rule::{IntrRuleACInfo, ProtoRuleName, RuleACInst, RuleInfo};
 
 /// The version of the certificate format this module writes.
-pub const CERT_FORMAT_VERSION: u32 = 6;
+pub const CERT_FORMAT_VERSION: u32 = 7;
 
 /// The application of a case of a precomputed source: the log of the
 /// refined case continues the case's log (`base` events) with the events of
@@ -75,18 +74,19 @@ pub struct Pruned {
     pub log: Events,
     /// Further fields of the entry: `method` and `unsupported` of the
     /// contradiction that refutes the branch.
-    pub extra: Vec<(&'static str, Value)>,
+    pub extra: Vec<(&'static str, Arc<Value>)>,
     /// The application of a source case whose refinement dropped the branch
     /// (the log is that of the refined case).
     pub app: Option<SourceApp>,
 }
 
-/// An event as its JSON text: a proof has very many events, each is small,
-/// and all the export does with most is to write it out.
-pub type Event = Arc<str>;
+/// A single occurrence in a log. The outer pointer identifies a shared
+/// prefix of two branches (see `LogTable`). The inner pointer shares
+/// repeated JSON text even for unrelated branches.
+pub type Event = Arc<Arc<str>>;
 
 fn event_text(ev: &Value) -> Event {
-    Arc::from(ev.to_string())
+    Arc::new(Arc::from(ev.to_string()))
 }
 
 fn event_value(ev: &str) -> Value {
@@ -203,7 +203,15 @@ impl Events {
 /// Where dropped branches are recorded.
 #[derive(Debug, Default)]
 pub struct CertSink {
+    /// Only unsnapshotted source precomputation uses dead-chain markers.
+    compact_chains: bool,
     pruned: Mutex<Vec<Pruned>>,
+    /// Intern only within a recording pass. Branches often repeat the
+    /// same node, unification problem or explanation of a failed step.
+    texts: Mutex<tamarin_utils::FastSet<Arc<str>>>,
+    /// Keep structured witnesses intact. Re-parsing their text can fail
+    /// for deeply nested terms at the JSON parser's recursion limit.
+    extras: Mutex<tamarin_utils::FastSet<Arc<Value>>>,
     /// Branches recorded elsewhere and shared (a source's cases that do not
     /// fit a goal, kept with the memoised refinement), each list once.
     shared: Mutex<Vec<Arc<[Pruned]>>>,
@@ -223,6 +231,33 @@ pub struct CertSink {
 impl CertSink {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(super) fn for_source(snapshots: bool) -> Arc<Self> {
+        Arc::new(Self {
+            compact_chains: !snapshots,
+            ..Self::default()
+        })
+    }
+
+    fn intern(&self, text: String) -> Arc<str> {
+        let mut texts = self.texts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(have) = texts.get(text.as_str()) {
+            return have.clone();
+        }
+        let event: Arc<str> = Arc::from(text);
+        texts.insert(event.clone());
+        event
+    }
+
+    fn intern_extra(&self, value: Value) -> Arc<Value> {
+        let mut extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(have) = extras.get(&value) {
+            return have.clone();
+        }
+        let extra = Arc::new(value);
+        extras.insert(extra.clone());
+        extra
     }
 
     fn push(&self, p: Pruned) {
@@ -310,10 +345,48 @@ impl CertSink {
     }
 }
 
+/// A chain candidate can fail to unify immediately after insertion of a
+/// single edge. The checker tries every direct edge and every destructor
+/// from the chain goal itself. Recognize only this suffix, before JSON
+/// serialization. Any other event (including store splits or simplification)
+/// cancels the candidate and keeps its entire log.
+#[derive(Clone, Copy, Debug)]
+enum ChainStage {
+    Goal,
+    Destructor,
+    Connecting,
+    Edge,
+    NoUnifier,
+}
+
+impl ChainStage {
+    fn advance(self, ev: &Value) -> Option<Self> {
+        use ChainStage::*;
+        match (self, ev.get("ev")?.as_str()?) {
+            (Goal, "node") if ev.get("variants")?.as_bool() == Some(false) => Some(Destructor),
+            (Destructor, "exploitKU" | "requiresKU" | "less") => Some(Destructor),
+            (Goal, "chainDirect") | (Destructor, "chainExt") => Some(Connecting),
+            (Connecting, "edges") if ev.get("edges")?.as_array()?.len() == 1 => Some(Edge),
+            (Edge, "eqs")
+                if ev.get("dead")?.as_bool() == Some(true)
+                    && ev.get("reason")?.as_str() == Some("noUnifier")
+                    && ev.get("unifiers")?.as_array()?.is_empty()
+                    && ev.get("later").is_none()
+                    && ev.get("k").is_none() =>
+            {
+                Some(NoUnifier)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The event log of one constraint system.
 #[derive(Debug, Clone)]
 pub struct CertLog {
     events: Events,
+    /// Stage and actual shared prefix through the chain's `solveGoal`.
+    chain: Option<(ChainStage, Arc<Events>)>,
     sink: Option<Arc<CertSink>>,
     /// Where the cases of a source that do not fit the goal it is applied to
     /// are recorded (the certificate's `prunedOther`); `sink` when `None`.
@@ -322,7 +395,8 @@ pub struct CertLog {
     dead: bool,
     /// The pending disjunctions of the equation store as last recorded
     /// (`eqDisj`); none recorded means none pending.
-    disj: Option<Event>,
+    disj: Option<Arc<str>>,
+    cached_conj: Arc<Vec<crate::tools::equation_store::EqDisj>>,
     /// The substitution of the last `subst` event.
     subst: Option<Arc<crate::tools::equation_store::LNSubst>>,
     /// The domain of the substitution as the `subst` events of this log
@@ -403,10 +477,12 @@ impl CertLog {
     pub fn new(sink: Option<Arc<CertSink>>) -> Self {
         CertLog {
             events: Events::default(),
+            chain: None,
             sink,
             other: None,
             dead: false,
             disj: None,
+            cached_conj: Default::default(),
             subst: None,
             subst_dom: Arc::default(),
             outside: false,
@@ -559,10 +635,24 @@ impl CertLog {
         self.other.clone().or_else(|| self.sink.clone())
     }
 
+    /// Called immediately after recording a chain goal, before any of
+    /// its candidates. Clones of this system share that exact prefix.
+    pub(super) fn begin_chain(&mut self) {
+        if self.app.is_none() && self.sink.as_ref().is_some_and(|s| s.compact_chains) {
+            self.chain = Some((ChainStage::Goal, Arc::new(self.events.clone())));
+        }
+    }
+
     pub fn push(&mut self, mut ev: Value) {
+        if let Some((stage, prefix)) = self.chain.take() {
+            self.chain = stage.advance(&ev).map(|next| (next, prefix));
+        }
         self.note_listing(&ev);
         shape(&mut ev);
-        let text = event_text(&ev);
+        let text = match &self.sink {
+            Some(sink) => Arc::new(sink.intern(ev.to_string())),
+            None => event_text(&ev),
+        };
         // as `collect_outside` reads a term: `"k"` is the kind of its symbol
         if !self.outside && outside_builtin_in(&text) {
             self.outside = true;
@@ -572,7 +662,7 @@ impl CertLog {
 
     /// Whether the log records the simplification of the equation store
     /// (`eqSimp`, `eqDisj`, the reason of a dead branch): not once it holds
-    /// a built-in AC or C symbol, whose disjunctions are large and whose
+    /// an unsupported built-in AC or C symbol, whose disjunctions are large and whose
     /// certificate has no proof.
     pub fn store_detail(&self) -> bool {
         !self.outside
@@ -606,12 +696,23 @@ impl CertLog {
     /// Start the log of a new proof step.
     pub fn reset(&mut self, step: u64) {
         self.events = Events::default();
+        self.chain = None;
         self.restart_deltas();
         self.events
             .push(event_text(&json!({"ev": "step", "id": step})));
         self.dead = false;
         self.outside = false;
         self.app = None;
+    }
+
+    /// Unchanged disjunctions share their substitutions across copies of
+    /// the store. Compare them before constructing the JSON snapshot.
+    pub fn sync_store(&mut self, store: &crate::tools::equation_store::EquationStore) {
+        if self.cached_conj.as_ref() == &store.conj {
+            return;
+        }
+        self.cached_conj = Arc::new(store.conj.clone());
+        self.sync_disj(disjunctions(store));
     }
 
     /// Record the pending disjunctions of the equation store (`conj`, from
@@ -720,10 +821,27 @@ impl CertLog {
             extra.push(("clash", clash.clone()));
         }
         if let Some(sink) = &self.sink {
+            // The source writer already deduplicates by reason and log
+            // identity. Thus all such candidates at one goal share a
+            // single marker, including when no candidate is live.
+            let (why, events) = match &self.chain {
+                Some((ChainStage::NoUnifier, prefix))
+                    if sink.compact_chains
+                        && self.app.is_none()
+                        && why == "eqStore"
+                        && extra.is_empty() =>
+                {
+                    ("deadChain", prefix.as_ref())
+                }
+                _ => (why, &self.events),
+            };
             sink.push(Pruned {
                 why: why.to_string(),
-                log: self.events.clone(),
-                extra,
+                log: events.clone(),
+                extra: extra
+                    .into_iter()
+                    .map(|(k, v)| (k, sink.intern_extra(v)))
+                    .collect(),
                 app: self.app,
             });
         }
@@ -814,12 +932,20 @@ impl SourceCert {
 #[derive(Debug, Default)]
 pub struct CertSession {
     table: Mutex<SourceTable>,
-    /// The digest of the theory-file record of each source of the table
-    /// that a certificate referred to.
-    digests: Mutex<BTreeMap<usize, String>>,
+    /// Records already flushed to the current theory file. Writers share
+    /// these digests only after the referenced records are on disk.
+    published: Mutex<PublishedTheory>,
     /// `--cert-snapshots`: write the system at each proof node and at the
     /// end of each source case's precomputation (debug only).
     snapshots: bool,
+}
+
+#[derive(Debug, Default)]
+struct PublishedTheory {
+    path: std::path::PathBuf,
+    size: u64,
+    rules: String,
+    sources: BTreeMap<usize, String>,
 }
 
 #[derive(Debug, Default)]
@@ -946,22 +1072,21 @@ pub fn sort_str(s: LSort) -> &'static str {
     }
 }
 
-/// The name of Diffie-Hellman multiplication as a term writes it (kind
-/// `ac-builtin`): inside the fragment, unlike the other built-in AC and C
-/// symbols.
+/// The built-in AC and C symbols with a checked deduction in Lean.
 const DH_MULT: &str = "Mult";
+const BP_EMAP: &str = "EMap";
 
-/// Whether an event's text has a built-in AC or C symbol other than
-/// Diffie-Hellman's `Mult` (as `collect_outside` reads a term: `"k"` is the
-/// kind of its symbol; keys are written in sorted order, so `"f"` comes
-/// right before `"k"`).
+/// Match the exclusions of `collect_outside` while the branch is being
+/// built. The checker needs the equation-store trace for pairings too.
+/// In a serialized term the key "f" immediately precedes the key "k".
 fn outside_builtin_in(text: &str) -> bool {
-    text.contains("\"k\":\"c-builtin\"")
+    text.matches("\"k\":\"c-builtin\"").count()
+        > text.matches("\"f\":\"EMap\",\"k\":\"c-builtin\"").count()
         || text.matches("\"k\":\"ac-builtin\"").count()
             > text.matches("\"f\":\"Mult\",\"k\":\"ac-builtin\"").count()
 }
 
-/// An event as format 6 writes it: without what the record of the solver
+/// An event as format 7 writes it: without what the record of the solver
 /// keeps for itself (`note_listing`, the reason of a dead branch) and no
 /// consumer needs, and without the witnesses a consumer recomputes from the
 /// system (the order paths of `less`, the valuation of `evalAtoms`).
@@ -973,14 +1098,7 @@ fn shape(ev: &mut Value) {
         }
     };
     match m.get("ev").and_then(Value::as_str).unwrap_or_default() {
-        "eqSimp" => {
-            remove(m, &["substs", "applied", "locals", "removed"]);
-            if let Some(Value::Array(ds)) = m.get_mut("dropped") {
-                for d in ds.iter_mut().filter_map(Value::as_object_mut) {
-                    d.retain(|k, _| k == "k" || k == "why");
-                }
-            }
-        }
+        "eqSimp" => remove(m, &["substs", "removed"]),
         "eqDisj" => {
             if let Some(Value::Array(cs)) = m.get_mut("conj") {
                 for c in cs.iter_mut().filter_map(Value::as_object_mut) {
@@ -990,8 +1108,6 @@ fn shape(ev: &mut Value) {
         }
         "eqs" => remove(m, &["residual", "subst"]),
         "node" => remove(m, &["variants"]),
-        "source" => remove(m, &["names", "srcGoal"]),
-        "split" => remove(m, &["arm", "substs"]),
         "fatom" | "fall" => {
             if let Some(Value::Object(w)) = m.get_mut("witness") {
                 for k in ["first", "leaf", "pos", "terms"] {
@@ -1029,6 +1145,13 @@ fn shape(ev: &mut Value) {
     }
 }
 
+/// Construct a JSON object by moving its children. The json! macro
+/// serializes each nested Value again, copying the whole subtree at
+/// each level of a term, fact, rule and event.
+pub(super) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+
 pub fn var(v: &LVar) -> Value {
     json!({"n": v.name, "i": v.idx, "s": sort_str(v.sort)})
 }
@@ -1061,11 +1184,15 @@ fn name(n: &Name) -> Value {
 
 pub fn term(t: &LNTerm) -> Value {
     match t {
-        Term::Lit(Lit::Var(v)) => json!({"v": var(v)}),
+        Term::Lit(Lit::Var(v)) => object([("v", var(v))]),
         Term::Lit(Lit::Con(n)) => name(n),
         Term::App(f, args) => {
             let (n, k) = fun_sym(f);
-            json!({"f": n, "k": k, "a": args.iter().map(term).collect::<Vec<_>>()})
+            object([
+                ("f", n.into()),
+                ("k", k.into()),
+                ("a", Value::Array(args.iter().map(term).collect())),
+            ])
         }
     }
 }
@@ -1073,21 +1200,25 @@ pub fn term(t: &LNTerm) -> Value {
 fn bterm(t: &BLNTerm) -> Value {
     match t {
         Term::Lit(Lit::Var(BVar::Bound(k))) => json!({"v": {"b": k}}),
-        Term::Lit(Lit::Var(BVar::Free(v))) => json!({"v": var(v)}),
+        Term::Lit(Lit::Var(BVar::Free(v))) => object([("v", var(v))]),
         Term::Lit(Lit::Con(n)) => name(n),
         Term::App(f, args) => {
             let (n, k) = fun_sym(f);
-            json!({"f": n, "k": k, "a": args.iter().map(bterm).collect::<Vec<_>>()})
+            object([
+                ("f", n.into()),
+                ("k", k.into()),
+                ("a", Value::Array(args.iter().map(bterm).collect())),
+            ])
         }
     }
 }
 
 fn fact_with<T>(f: &Fact<T>, enc: impl Fn(&T) -> Value) -> Value {
-    json!({
-        "n": fact_tag_name(&f.tag),
-        "p": f.is_persistent(),
-        "a": f.terms().iter().map(enc).collect::<Vec<_>>(),
-    })
+    object([
+        ("n", fact_tag_name(&f.tag).into()),
+        ("p", f.is_persistent().into()),
+        ("a", Value::Array(f.terms().iter().map(enc).collect())),
+    ])
 }
 
 pub fn fact(f: &LNFact) -> Value {
@@ -1130,13 +1261,13 @@ pub fn rule(r: &RuleACInst) -> Value {
     let acts = r.actions.iter().map(fact).collect::<Vec<_>>();
     let concs = r.conclusions.iter().map(fact).collect::<Vec<_>>();
     let row = dh_row(&kind, &prems, &acts, &concs);
-    let mut out = json!({
-        "name": name,
-        "kind": kind,
-        "prems": prems,
-        "acts": acts,
-        "concs": concs,
-    });
+    let mut out = object([
+        ("name", name.into()),
+        ("kind", kind.into()),
+        ("prems", Value::Array(prems)),
+        ("acts", Value::Array(acts)),
+        ("concs", Value::Array(concs)),
+    ]);
     if let Some(row) = row {
         out["row"] = json!(row);
     }
@@ -1326,7 +1457,7 @@ pub fn subst(s: &tamarin_term::subst::Subst<Name, LVar>) -> Value {
 pub fn bindings<'a>(it: impl IntoIterator<Item = (&'a LVar, &'a LNTerm)>) -> Value {
     Value::Array(
         it.into_iter()
-            .map(|(v, t)| json!({"v": var(v), "t": term(t)}))
+            .map(|(v, t)| object([("v", var(v)), ("t", term(t))]))
             .collect(),
     )
 }
@@ -1369,7 +1500,12 @@ pub fn disjunctions(store: &crate::tools::equation_store::EquationStore) -> Valu
         store
             .conj
             .iter()
-            .map(|d| json!({"id": d.split_id.0, "substs": disjunction(&d.substs)}))
+            .map(|d| {
+                object([
+                    ("id", d.split_id.0.into()),
+                    ("substs", Value::Array(disjunction(&d.substs))),
+                ])
+            })
             .collect(),
     )
 }
@@ -1397,6 +1533,7 @@ struct Outside<'a> {
     /// The shared logs already looked at.
     seen: Vec<bool>,
     blocks: SeenBlocks,
+    texts: tamarin_utils::FastSet<Arc<str>>,
     reasons: std::collections::BTreeSet<String>,
 }
 
@@ -1442,6 +1579,7 @@ fn collect_outside(v: &Value, out: &mut Outside<'_>) {
             if let (Some(Value::String(f)), Some(Value::String(k))) = (m.get("f"), m.get("k"))
                 && !matches!(k.as_str(), "free" | "ac" | "ac-union")
                 && !(k == "ac-builtin" && f == DH_MULT)
+                && !(k == "c-builtin" && f == BP_EMAP)
             {
                 out.reasons
                     .insert(format!("built-in function symbol {f} ({k})"));
@@ -1470,11 +1608,17 @@ fn collect_outside(v: &Value, out: &mut Outside<'_>) {
     }
 }
 
+/// Check a repeated event only once across the logs of a certificate.
+fn scan_event(e: &Event, out: &mut Outside<'_>) {
+    if out.texts.insert(e.as_ref().clone()) && may_be_outside(e) {
+        collect_outside(&event_value(e), out);
+    }
+}
+
 /// [`collect_outside`] of each event of a log that the walk has not seen.
 fn collect_outside_events(log: &Events, out: &mut Outside<'_>) {
-    let events: Vec<Event> = log.unseen(&mut out.blocks).into_iter().cloned().collect();
-    for e in events.iter().filter(|e| may_be_outside(e)) {
-        collect_outside(&event_value(e), out);
+    for e in log.unseen(&mut out.blocks) {
+        scan_event(e, out);
     }
 }
 
@@ -1495,13 +1639,13 @@ fn collect_outside_pruned(p: &Pruned, out: &mut Outside<'_>) {
     let extra: serde_json::Map<String, Value> = p
         .extra
         .iter()
-        .map(|(k, v)| (k.to_string(), v.clone()))
+        .map(|(k, v)| (k.to_string(), v.as_ref().clone()))
         .collect();
     collect_outside(&Value::Object(extra), out);
     match p.app {
         Some(app) => {
-            for e in p.log.iter().skip(app.base).filter(|e| may_be_outside(e)) {
-                collect_outside(&event_value(e), out);
+            for e in p.log.iter().skip(app.base) {
+                scan_event(e, out);
             }
         }
         None => collect_outside_events(&p.log, out),
@@ -1680,6 +1824,86 @@ fn write_expanded(
     }
 }
 
+/// Tables local to one proof or source. The numbers reflect first use,
+/// never hash iteration order. Moving each value into the index keeps
+/// large unifier families out of the individual split arms.
+#[derive(Default)]
+struct FieldTable(tamarin_utils::FastMap<Value, usize>);
+
+impl FieldTable {
+    fn replace(&mut self, value: &mut Value) {
+        let next = self.0.len();
+        *value = (*self.0.entry(value.take()).or_insert(next)).into();
+    }
+
+    fn write(self, out: &mut impl TextOut) {
+        let mut ordered = vec![Value::Null; self.0.len()];
+        for (value, i) in self.0 {
+            ordered[i] = value;
+        }
+        out.push('[');
+        for (i, value) in ordered.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&value.to_string());
+        }
+        out.push(']');
+    }
+}
+
+#[derive(Default)]
+struct LogFields {
+    vars: FieldTable,
+    unifiers: FieldTable,
+}
+
+impl LogFields {
+    /// Only shorten fields whose types are fixed by the event schema.
+    /// A source's nested application uses the same tables as its parent.
+    fn pack(&mut self, e: &mut Value) {
+        match e.get("ev").and_then(Value::as_str) {
+            Some("eqs") => {
+                if let Some(us) = e.get_mut("unifiers")
+                    && us.as_array().is_some_and(|xs| xs.len() > 1)
+                {
+                    self.unifiers.replace(us);
+                }
+                for (field, other) in [("eqs", "posed"), ("chosen", "free")] {
+                    if e[field].is_array() && e[field] == e[other] {
+                        e[field] = 0.into();
+                    }
+                }
+            }
+            Some(kind @ ("rename" | "source")) => {
+                let (names, pairs) = if kind == "rename" {
+                    ("eliminated", "map")
+                } else {
+                    ("new", "inst")
+                };
+                if let Some(Value::Array(xs)) = e.get_mut(names) {
+                    for x in xs {
+                        self.vars.replace(x);
+                    }
+                }
+                if let Some(Value::Array(ps)) = e.get_mut(pairs) {
+                    for pair in ps.iter_mut().filter_map(Value::as_array_mut) {
+                        for x in pair {
+                            self.vars.replace(x);
+                        }
+                    }
+                }
+                if let Some(Value::Array(app)) = e.get_mut("app") {
+                    for event in app {
+                        self.pack(event);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The logs of one certificate file or one source record, as a tree: a log
 /// that continues an earlier one names it (`base`), the place in it where
 /// it starts (`from`) and how many of its events it shares (`n`), and
@@ -1760,32 +1984,65 @@ impl LogTable {
         }
     }
 
-    /// `[log]`, each `{"base", "from", "n", "ev"}` (the first three only
-    /// for a log that shares events).
+    /// Both lemma proofs and precomputed sources use this representation.
+    /// Keep occurrences distinct when finding log prefixes. Once the
+    /// prefixes are fixed, equal event text can share a dictionary entry.
     fn write(&self, ids: &BTreeMap<usize, usize>, out: &mut impl TextOut) {
-        out.push('[');
+        let mut index = tamarin_utils::FastMap::<&str, usize>::default();
+        let mut events = Vec::new();
+        out.push_str(r#"{"entries":["#);
         for (k, (seq, head)) in self.seqs.iter().zip(&self.heads).enumerate() {
-            if k > 0 {
+            if k != 0 {
                 out.push(',');
             }
             out.push('{');
             let shared = match head {
                 Some((b, from, n)) => {
-                    out.push_str(&format!("\"base\":{b},\"from\":{from},\"n\":{n},"));
+                    out.push_str(&format!(r#""base":{b},"from":{from},"n":{n},"#));
                     *n
                 }
                 None => 0,
             };
-            out.push_str("\"ev\":[");
+            out.push_str(r#""ev":["#);
             for (i, e) in seq[shared..].iter().enumerate() {
-                if i > 0 {
+                if i != 0 {
                     out.push(',');
                 }
-                write_text(e, ids, out);
+                let id = index.entry(e).or_insert_with(|| {
+                    events.push(e);
+                    events.len() - 1
+                });
+                out.push_str(&id.to_string());
             }
             out.push_str("]}");
         }
-        out.push(']');
+        drop(index);
+        let mut fields = LogFields::default();
+        out.push_str(r#"],"events":["#);
+        for (i, text) in events.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            // Unchanged events go directly to the output. The text is
+            // already JSON from the recorder. If a term exceeds the parser's
+            // nesting limit, its fields stay inline. Source numbering still
+            // applies to the entire event, including nested applications.
+            if [r#""ev":"source""#, r#""ev":"rename""#, r#""ev":"eqs""#]
+                .iter()
+                .any(|key| text.contains(key))
+                && let Ok(mut event) = serde_json::from_str(text)
+            {
+                fields.pack(&mut event);
+                write_text(&event.to_string(), ids, out);
+            } else {
+                write_text(text, ids, out);
+            }
+        }
+        out.push_str(r#"],"vars":"#);
+        fields.vars.write(out);
+        out.push_str(r#","unifiers":"#);
+        fields.unifiers.write(out);
+        out.push('}');
     }
 }
 
@@ -1796,7 +2053,7 @@ impl LogTable {
 fn pruned_entry(p: &Pruned, own: bool, table: &mut LogTable) -> Value {
     let mut head = json!({ "why": p.why });
     for (k, v) in &p.extra {
-        head[*k] = v.clone();
+        head[*k] = v.as_ref().clone();
     }
     let skip = match (p.app, own) {
         (Some(app), _) => {
@@ -1822,7 +2079,7 @@ fn pruned_entry(p: &Pruned, own: bool, table: &mut LogTable) -> Value {
 fn source_record(entry: &SourceEntry, digest_of: &dyn Fn(usize) -> String) -> String {
     let mut table = LogTable::default();
     let cases: Vec<usize> = entry.cases.iter().map(|l| table.add(l, 0)).collect();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = tamarin_utils::FastSet::default();
     let mut pruned = Vec::new();
     let mut numbering = Numbering::default();
     // in the order of the passes, each entry once (an application's list of
@@ -1830,7 +2087,7 @@ fn source_record(entry: &SourceEntry, digest_of: &dyn Fn(usize) -> String) -> St
     for part in Derivation::parts(&entry.derivation) {
         for p in &part.pruned {
             let e = pruned_entry(p, true, &mut table);
-            let text = e.to_string();
+            let text: Arc<str> = Arc::from(e.to_string());
             if seen.insert(text.clone()) {
                 numbering.note_text(&text);
                 pruned.push(text);
@@ -1838,11 +2095,16 @@ fn source_record(entry: &SourceEntry, digest_of: &dyn Fn(usize) -> String) -> St
         }
         part.used.iter().for_each(|&k| numbering.note(k));
     }
+    // No more logs can be added. Release the construction indices
+    // before allocating the full record.
+    drop(seen);
+    drop(std::mem::take(&mut table.at));
+    drop(std::mem::take(&mut table.by_id));
     table.note_sources(&mut numbering);
     let ids = &numbering.ids;
     let refs: Vec<String> = numbering.order.iter().map(|&k| digest_of(k)).collect();
-    let mut out = String::new();
     let head = json!({"goal": entry.goal, "refined": entry.refined, "refs": refs}).to_string();
+    let mut out = String::new();
     out.push_str(head.strip_suffix('}').unwrap_or(&head));
     out.push_str(",\"logs\":");
     table.write(ids, &mut out);
@@ -1871,28 +2133,24 @@ fn source_record(entry: &SourceEntry, digest_of: &dyn Fn(usize) -> String) -> St
 
 /// A record of the theory file: `{"digest": "sha256:<hex>", "<key>": text}`,
 /// the digest that of `text` exactly as written.
-fn theory_record(key: &str, text: &str) -> (String, String) {
-    let digest = format!("sha256:{}", crate::intruder_variants::sha256_hex(text));
-    let line = format!("{{\"digest\":\"{digest}\",\"{key}\":{text}}}");
-    (digest, line)
+fn theory_record(key: &str, mut text: String) -> (String, String) {
+    let digest = format!("sha256:{}", crate::intruder_variants::sha256_hex(&text));
+    text.insert_str(0, &format!("{{\"digest\":\"{digest}\",\"{key}\":"));
+    text.push('}');
+    (digest, text)
 }
 
-/// The digest of the record of source `k` (computed once per session),
+/// The digest of the record of source `k` (computed once per theory file),
 /// and the records of it and of the sources it refers to that `new` does
 /// not have yet.
 fn source_digest(
-    session: &CertSession,
+    digests: &mut BTreeMap<usize, String>,
     entries: &[Arc<SourceEntry>],
     k: usize,
     stack: &mut Vec<usize>,
     new: &mut Vec<(String, String)>,
 ) -> Result<String, String> {
-    if let Some(d) = session
-        .digests
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&k)
-    {
+    if let Some(d) = digests.get(&k) {
         return Ok(d.clone());
     }
     if stack.contains(&k) {
@@ -1913,22 +2171,18 @@ fn source_digest(
     }
     let mut refs = BTreeMap::new();
     for &r in &numbering.order {
-        refs.insert(r, source_digest(session, entries, r, stack, new)?);
+        refs.insert(r, source_digest(digests, entries, r, stack, new)?);
     }
     stack.pop();
     let text = source_record(entry, &|r| refs.get(&r).cloned().unwrap_or_default());
-    let (digest, line) = theory_record("source", &text);
-    session
-        .digests
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(k, digest.clone());
+    let (digest, line) = theory_record("source", text);
+    digests.insert(k, digest.clone());
     new.push((digest.clone(), line));
     Ok(digest)
 }
 
 /// Add the records `new` to the theory file `path` (JSON Lines: the header
-/// `{"version": 6, "theory"}`, then one record per line), those it does not
+/// `{"version": 7, "theory"}`, then one record per line), those it does not
 /// have yet, under an exclusive lock: lemmas of one theory proved by
 /// several processes share it.
 pub fn store_theory_records(
@@ -1947,18 +2201,25 @@ pub fn store_theory_records(
     let mut have = std::collections::BTreeSet::new();
     let mut first = None;
     f.seek(std::io::SeekFrom::Start(0))?;
-    for line in std::io::BufReader::new(&f).lines() {
-        let line = line?;
-        if first.is_none() {
-            first = Some(line.clone());
-            continue;
+    let mut reader = std::io::BufReader::new(&f);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        // A killed writer can leave a digest prefix without its record.
+        if !line.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("incomplete certificate record in {}", path.display()),
+            ));
         }
-        if let Some(d) = line
+        if first.is_none() {
+            first = Some(line.trim_end().to_owned());
+        } else if let Some(d) = line
             .strip_prefix("{\"digest\":\"")
             .and_then(|r| r.get(..71))
         {
             have.insert(d.to_string());
         }
+        line.clear();
     }
     let mut w = std::io::BufWriter::new(&f);
     if first.as_deref() != Some(header.as_str()) {
@@ -2141,13 +2402,13 @@ fn node_pruned_json(p: &Pruned, logs: &mut ExportLogs) -> Value {
             "log": logs.share_from(&p.log, app.base),
         });
         for (k, v) in &p.extra {
-            out[*k] = v.clone();
+            out[*k] = v.as_ref().clone();
         }
         return out;
     }
     let mut out = json!({ "why": p.why, "log": logs.share(&p.log) });
     for (k, v) in &p.extra {
-        out[*k] = v.clone();
+        out[*k] = v.as_ref().clone();
     }
     let applied = p
         .log
@@ -2880,16 +3141,16 @@ fn export_node(
             None => logs.share(&Events::default()),
         };
         let proof = export_node(ctx, case_sys, child, case_log, sink, step, logs)?;
-        out_cases.push(json!({"name": name, "proof": proof}));
+        out_cases.push(object([("name", name.into()), ("proof", proof)]));
     }
-    let mut out = json!({
-        "method": method,
-        "goal": goal_json,
-        "srcId": src_id,
-        "log": log,
-        "cases": out_cases,
-        "pruned": pruned,
-    });
+    let mut out = object([
+        ("method", method.into()),
+        ("goal", goal_json),
+        ("srcId", src_id),
+        ("log", log),
+        ("cases", Value::Array(out_cases)),
+        ("pruned", Value::Array(pruned)),
+    ]);
     if let Some(stale) = stale {
         out["staleGoal"] = stale;
     }
@@ -2907,7 +3168,7 @@ fn export_node(
 pub const SNAPSHOT_KEY: &str = "system";
 
 /// Whether the export writes snapshots of the systems.
-fn snapshots(ctx: &crate::constraint::solver::context::ProofContext) -> bool {
+pub(super) fn snapshots(ctx: &crate::constraint::solver::context::ProofContext) -> bool {
     ctx.cert.as_deref().is_some_and(CertSession::snapshots)
 }
 
@@ -3074,26 +3335,16 @@ pub fn certificate(
     force: bool,
 ) -> Result<String, String> {
     let mut out = String::new();
-    let mut records = Vec::new();
-    let file = theory_file_name(theory);
-    certificate_into(
-        theory,
-        lemma,
-        backend,
-        tree,
-        session,
-        force,
-        &file,
-        &mut records,
-        &mut out,
-    )?;
+    certificate_into(theory, lemma, backend, tree, session, force, None, &mut out)?
+        .map_err(|e| e.to_string())?;
     Ok(out)
 }
 
 /// [`certificate`], written to `w` as it is made (a large certificate is
 /// not held in memory as a whole).  `Err` if there is no certificate (as
 /// for [`certificate`]); then nothing has been written.  `Ok(Err(e))` if
-/// writing failed.
+/// writing failed. A successful proof returns its header and root method.
+/// Diagnostics are already small and need no separate summary.
 pub fn write_certificate(
     theory: &str,
     lemma: &str,
@@ -3103,29 +3354,19 @@ pub fn write_certificate(
     force: bool,
     dir: &std::path::Path,
     w: &mut dyn std::io::Write,
-) -> Result<std::io::Result<()>, String> {
+) -> Result<std::io::Result<Option<Value>>, String> {
     let mut out = WriteOut { w, err: None };
-    let mut records = Vec::new();
-    let file = theory_file_name(theory);
-    certificate_into(
+    let stored = certificate_into(
         theory,
         lemma,
         backend,
         tree,
         session,
         force,
-        &file,
-        &mut records,
+        Some(dir),
         &mut out,
     )?;
-    if let Some(e) = out.err {
-        return Ok(Err(e));
-    }
-    Ok(if records.is_empty() {
-        Ok(())
-    } else {
-        store_theory_records(&dir.join(&file), theory, &records)
-    })
+    Ok(out.err.map_or(stored, Err))
 }
 
 /// The name of the theory file of the certificates of `theory` (in the
@@ -3134,9 +3375,8 @@ pub fn theory_file_name(theory: &str) -> String {
     format!("{theory}.theory.jsonl")
 }
 
-/// The text of [`certificate`] into `out`, and the records of the theory
-/// file it refers to (`theory_file`) in `records`; `Err` before anything is
-/// written.
+/// Emit the referenced theory records first when writing to a directory.
+/// A replay error leaves the lemma output untouched.
 #[allow(clippy::too_many_arguments)]
 fn certificate_into(
     theory: &str,
@@ -3145,10 +3385,9 @@ fn certificate_into(
     tree: Result<ExportedProof, ExportError>,
     session: &CertSession,
     force: bool,
-    theory_file: &str,
-    records: &mut Vec<(String, String)>,
+    dir: Option<&std::path::Path>,
     out: &mut impl TextOut,
-) -> Result<(), String> {
+) -> Result<std::io::Result<Option<Value>>, String> {
     let outside = |reasons: std::collections::BTreeSet<String>| {
         let reasons: Vec<String> = reasons.into_iter().collect();
         json!({
@@ -3215,6 +3454,7 @@ fn certificate_into(
         logs: &ex.logs,
         seen: vec![false; ex.logs.len()],
         blocks: SeenBlocks::default(),
+        texts: Default::default(),
         reasons: std::collections::BTreeSet::new(),
     };
     collect_outside(&ex.proof, &mut scan);
@@ -3240,21 +3480,53 @@ fn certificate_into(
         force && !scan.reasons.is_empty() && scan.reasons.iter().all(|r| is_forceable_reason(r));
     if !scan.reasons.is_empty() && !forced {
         out.push_str(&outside(scan.reasons).to_string());
-        return Ok(());
+        return Ok(Ok(None));
     }
-    // the records of the theory file: the rules and the sources
+    let theory_file = theory_file_name(theory);
     let (rules_digest, rules_line) =
-        theory_record("rules", &std::mem::take(&mut ex.rules).to_string());
-    records.push((rules_digest.clone(), rules_line));
-    let mut digests = Vec::new();
-    for &k in &numbering.order {
-        digests.push(source_digest(
-            session,
-            &entries,
-            k,
-            &mut Vec::new(),
-            records,
-        )?);
+        theory_record("rules", std::mem::take(&mut ex.rules).to_string());
+    let mut digests = Vec::with_capacity(numbering.order.len());
+    {
+        // Only source serialization and publication are shared. No proof
+        // search, replay or writes to the lemma writer occur under this lock.
+        // Taking the index makes every error a cache miss on the next call.
+        let path = dir.map(|d| d.join(&theory_file));
+        let mut published = session.published.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sources = BTreeMap::new();
+        let mut records = Vec::new();
+        let current = path.as_ref().is_some_and(|p| {
+            *p == published.path
+                && published.size != 0
+                && p.metadata().is_ok_and(|m| m.len() == published.size)
+        });
+        if current {
+            sources = std::mem::take(&mut published.sources);
+        }
+        if path.is_some() && (!current || published.rules != rules_digest) {
+            records.push((rules_digest.clone(), rules_line));
+        }
+        for &k in &numbering.order {
+            digests.push(source_digest(
+                &mut sources,
+                &entries,
+                k,
+                &mut Vec::new(),
+                &mut records,
+            )?);
+        }
+        if let Some(path) = path {
+            if !records.is_empty()
+                && let Err(e) = store_theory_records(&path, theory, &records)
+            {
+                return Ok(Err(e));
+            }
+            *published = PublishedTheory {
+                size: path.metadata().map_or(0, |m| m.len()),
+                path,
+                rules: rules_digest.clone(),
+                sources,
+            };
+        }
     }
     let ids = &numbering.ids;
     let texts: Vec<String> = unfit
@@ -3266,8 +3538,8 @@ fn certificate_into(
         })
         .collect();
     // in a fixed order and without repetitions
-    let mut other = texts.clone();
-    other.sort();
+    let mut other: Vec<&str> = texts.iter().map(String::as_str).collect();
+    other.sort_unstable();
     other.dedup();
     // the entries of each application's list, by their places in `other`
     let places: BTreeMap<usize, Vec<usize>> = ex
@@ -3276,7 +3548,7 @@ fn certificate_into(
         .map(|(list, (start, len))| {
             let at = texts[*start..start + len]
                 .iter()
-                .filter_map(|t| other.binary_search(t).ok())
+                .filter_map(|t| other.binary_search(&t.as_str()).ok())
                 .collect();
             (*list, at)
         })
@@ -3294,13 +3566,17 @@ fn certificate_into(
             "lemma": lemma,
         })
     };
+    // A small report for the driver. The root method selects the Lean
+    // checker. The proof and its source references stay in the file.
+    head["theoryFile"] = theory_file.into();
+    let mut summary = head.clone();
+    summary["proof"] = json!({"method": ex.proof.get("method")});
     // the restrictions of a proof by induction (see "Induction")
     if ex.proof.get("method").and_then(Value::as_str) == Some("induction")
         && !ex.restrictions.is_null()
     {
         head["restrictions"] = std::mem::take(&mut ex.restrictions);
     }
-    head["theoryFile"] = theory_file.into();
     head["rules"] = rules_digest.into();
     head["sources"] = digests.into();
     let head = head.to_string();
@@ -3317,7 +3593,7 @@ fn certificate_into(
         out.push_str(o);
     }
     out.push_str("]}");
-    Ok(())
+    Ok(Ok(Some(summary)))
 }
 
 #[cfg(test)]
@@ -3419,6 +3695,17 @@ mod tests {
         assert_eq!(in_trace(&sys, &node("l")), json!("last"));
         assert_eq!(in_trace(&sys, &node("a")), json!({"action": fact(&fa)}));
         assert_eq!(in_trace(&sys, &node("x")), Value::Null);
+    }
+
+    #[test]
+    fn pairing_keeps_equation_store_details() {
+        let point = json!({"a":[],"f":"EMap","k":"c-builtin"});
+        let product = json!({"a":[],"f":"Mult","k":"ac-builtin"});
+        let unknown = json!({"a":[],"f":"Other","k":"c-builtin"});
+        let xor = json!({"a":[],"f":"Xor","k":"ac-builtin"});
+        assert!(!outside_builtin_in(&json!([point, product]).to_string()));
+        assert!(outside_builtin_in(&json!([point, unknown]).to_string()));
+        assert!(outside_builtin_in(&json!([point, xor]).to_string()));
     }
 
     /// A `last` atom is encoded as `{"last": term}` and marks nothing: the
@@ -3567,6 +3854,239 @@ mod tests {
     }
 
     #[test]
+    fn only_flushed_sources_are_shared_between_lemmas() {
+        use std::fs;
+        let session = CertSession::default();
+        session
+            .table
+            .lock()
+            .unwrap()
+            .entries
+            .push(Arc::new(SourceEntry {
+                goal: json!({"ev":"test"}),
+                refined: false,
+                cases: vec![],
+                systems: vec![],
+                derivation: None,
+            }));
+        let tree = || {
+            Ok(ExportedProof {
+                proof: json!({"srcId": source_ref(0)}),
+                unfit: vec![],
+                unfit_lists: BTreeMap::new(),
+                used: vec![0],
+                logs: vec![],
+                skips: vec![],
+                snapshots: vec![],
+                rules: json!({}),
+                user_last: false,
+                restrictions: Value::Null,
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("tamarin_records_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let write = |dir: &std::path::Path, out: &mut Vec<u8>| {
+            write_certificate("T", "L", "native", tree(), &session, false, dir, out).unwrap()
+        };
+        // An in-memory export and a failed file write must not poison
+        // the next worker's first publication of this shared source.
+        let expected = certificate("T", "L", "native", tree(), &session, false).unwrap();
+        let mut lemma = Vec::new();
+        let next = dir.join("next");
+        assert!(write(&next, &mut lemma).is_err());
+        assert!(lemma.is_empty());
+        fs::create_dir(&next).unwrap();
+        for path in [&dir, &next] {
+            for _ in 0..2 {
+                lemma.clear();
+                write(path, &mut lemma).unwrap();
+                assert_eq!(lemma, expected.as_bytes());
+            }
+            let file = path.join(theory_file_name("T"));
+            let records = fs::read_to_string(&file).unwrap();
+            let lines: Vec<Value> = records
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let proof: Value = serde_json::from_slice(&lemma).unwrap();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(proof["rules"], lines[1]["digest"]);
+            assert_eq!(proof["sources"][0], lines[2]["digest"]);
+            // Even a complete digest must not hide an interrupted append.
+            let partial = records.trim_end();
+            fs::write(&file, partial).unwrap();
+            lemma.clear();
+            let err = write(path, &mut lemma).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(lemma.is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), partial);
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(next).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn packed_fields_are_local_to_the_table_and_preserve_order_and_sort() {
+        let x = json!({"i":1,"n":"x","s":"msg"});
+        let t = json!({"i":1,"n":"x","s":"node"});
+        let arm = json!({"ev":"eqs","unifiers":[[1],[2]],"chosen":[],"free":[],
+                         "eqs":[[1,2]],"posed":[[1,2]]});
+        let mut log = CertLog::new(None);
+        log.push(
+            json!({"ev":"source","srcId":source_ref(5),"new":[x],"inst":[[x,t]],"app":[
+                {"ev":"rename","map":[[t,x]],"eliminated":[t]},arm
+            ]}),
+        );
+        log.push(arm.clone());
+        log.push(json!({"ev":"eqs","unifiers":[[2],[1]],"eqs":[],"posed":[[1,2]]}));
+        log.push(arm);
+        let mut table = LogTable::default();
+        table.add(log.events(), 0);
+        let mut out = String::new();
+        table.write(&BTreeMap::from([(5, 0)]), &mut out);
+        let got: Value = serde_json::from_str(&out).unwrap();
+        let packed = json!({"ev":"eqs","unifiers":0,"chosen":0,"free":[],
+                            "eqs":0,"posed":[[1,2]]});
+        assert_eq!(
+            got,
+            json!({
+                "entries":[{"ev":[0,1,2,1]}], "vars":[x,t], "unifiers":[[[1],[2]],[[2],[1]]],
+                "events":[
+                    {"ev":"source","srcId":0,"new":[0],"inst":[[0,1]],"app":[
+                        {"ev":"rename","map":[[1,0]],"eliminated":[1]},packed
+                    ]},
+                    packed,{"ev":"eqs","unifiers":1,"eqs":[],"posed":[[1,2]]}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn deep_events_keep_inline_fields_and_source_numbers() {
+        // A term can exceed serde_json's parse depth. The writer already
+        // holds valid JSON and can emit the event without sharing fields.
+        let mut deep = Value::Null;
+        for _ in 0..160 {
+            deep = Value::Array(vec![deep]);
+        }
+        let mut log = CertLog::new(None);
+        log.push(json!({"ev":"node","rule":deep}));
+        log.push(json!({"ev":"source","srcId":source_ref(17),
+                        "new":[{"i":1,"n":"x","s":"msg"}],"app":[{"ev":"eqs","posed":[deep]}]}));
+        let mut table = LogTable::default();
+        table.add(log.events(), 0);
+        let mut out = String::new();
+        table.write(&BTreeMap::from([(17, 2)]), &mut out);
+        assert!(!out.contains("$src"));
+        let shallow: Value = serde_json::from_str(&out.replace(&deep.to_string(), "null")).unwrap();
+        assert_eq!(shallow["events"][1]["srcId"], 2);
+        assert_eq!(shallow["events"][1]["new"][0]["n"], "x");
+        assert_eq!(shallow["entries"][0]["ev"], json!([0, 1]));
+    }
+
+    #[test]
+    fn interning_text_preserves_distinct_log_prefixes() {
+        let sink = CertSink::new();
+        let mut a = CertLog::new(Some(sink.clone()));
+        let mut b = CertLog::new(Some(sink));
+        let event = json!({"ev": "solveGoal"});
+        a.push(event.clone());
+        b.push(event.clone());
+        let x = a.events().iter().next().unwrap();
+        let y = b.events().iter().next().unwrap();
+        assert!(Arc::ptr_eq(x.as_ref(), y.as_ref()));
+        let mut table = LogTable::default();
+        assert_eq!(table.add(a.events(), 0), 0);
+        assert_eq!(table.add(b.events(), 0), 1);
+        assert_eq!(
+            written(&table),
+            json!({"events":[event], "entries":[{"ev":[0]}, {"ev":[0]}], "vars":[], "unifiers":[]})
+        );
+    }
+
+    #[test]
+    fn only_immediate_unification_failures_share_a_chain_marker() {
+        let sink = CertSink::for_source(false);
+        let mut goal = CertLog::new(Some(sink.clone()));
+        let solve = json!({"ev": "solveGoal", "goal": {"ev": "chain"}});
+        goal.push(solve.clone());
+        goal.begin_chain();
+        let dead = json!({"ev": "eqs", "dead": true, "reason": "noUnifier", "unifiers": []});
+        let edges = json!({"ev": "edges", "edges": [[0,1]]});
+        let mut direct = goal.clone();
+        direct.push(json!({"ev": "chainDirect"}));
+        direct.push(edges.clone());
+        direct.push(dead.clone());
+        direct.prune("eqStore");
+        let mut extended = goal.clone();
+        extended.push(json!({"ev": "node", "variants": false}));
+        extended.push(json!({"ev": "exploitKU"}));
+        extended.push(json!({"ev": "less"}));
+        extended.push(json!({"ev": "requiresKU"}));
+        extended.push(json!({"ev": "chainExt"}));
+        extended.push(edges.clone());
+        for other in [
+            json!({"ev": "eqDisj"}),
+            json!({"ev": "eqs", "dead": true, "reason": "emptyDisj", "unifiers": []}),
+            json!({"ev": "eqs", "dead": true, "reason": "noUnifier", "unifiers": [[]]}),
+        ] {
+            let mut branch = extended.clone();
+            branch.push(other);
+            branch.prune("eqStore");
+        }
+        extended.push(dead.clone());
+        extended.prune("eqStore");
+        let pruned = sink.drain();
+        assert_eq!(pruned.len(), 5);
+        let mut table = LogTable::default();
+        for i in [0, 4] {
+            assert_eq!(
+                pruned_entry(&pruned[i], true, &mut table),
+                json!({"why": "deadChain", "phase": "precompute", "log": 0})
+            );
+        }
+        assert_eq!(
+            written(&table),
+            json!({"events":[solve], "entries":[{"ev":[0]}], "vars":[], "unifiers":[]})
+        );
+        assert!(pruned[1..4]
+            .iter()
+            .all(|p| p.why == "eqStore" && p.log.len() > 1));
+        // Normal proof steps, debug exports and case applications always
+        // keep the actual unification failure.
+        for (sink, app) in [
+            (CertSink::new(), false),
+            (CertSink::for_source(true), false),
+            (CertSink::for_source(false), true),
+        ] {
+            let mut branch = CertLog::new(Some(sink.clone()));
+            branch.push(solve.clone());
+            if app {
+                branch.set_app(1, 0, 1);
+            }
+            branch.begin_chain();
+            branch.push(json!({"ev": "chainDirect"}));
+            branch.push(edges.clone());
+            branch.push(dead.clone());
+            branch.prune("eqStore");
+            let full = sink.drain();
+            assert_eq!(full[0].why, "eqStore");
+            assert_eq!(full[0].log.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_deep_pruning_witness_survives_interning() {
+        let sink = CertSink::new();
+        let mut log = CertLog::new(Some(sink.clone()));
+        let witness = (0..135).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        log.prune_with("contradiction", vec![("witness", witness.clone())]);
+        let entry = pruned_entry(&sink.drain()[0], true, &mut LogTable::default());
+        assert_eq!(entry["witness"], witness);
+    }
+
+    #[test]
     fn an_application_of_a_source_case_holds_the_events_after_the_case_log() {
         let sink = CertSink::new();
         let mut log = CertLog::new(Some(sink.clone()));
@@ -3592,7 +4112,10 @@ mod tests {
             json!({"why": "eqStore", "srcId": {"$src": 7}, "caseId": 2, "phase": "apply",
                    "log": 0})
         );
-        assert_eq!(written(&table), json!([{"ev": [{"ev": "rename"}]}]));
+        assert_eq!(
+            written(&table),
+            json!({"events":[{"ev":"rename"}], "entries":[{"ev":[0]}], "vars":[], "unifiers":[]})
+        );
     }
 
     #[test]
@@ -3631,11 +4154,13 @@ mod tests {
         // second after two: it shares the two
         assert_eq!(
             written(&table),
-            json!([
-                {"ev": [{"ev": "step", "id": 0}, {"ev": "a"}]},
-                {"base": 0, "from": 0, "n": 1, "ev": [{"ev": "b"}, {"ev": "c"}]},
-                {"base": 1, "from": 0, "n": 2, "ev": [{"ev": "d"}]}
-            ])
+            json!({
+                "events":[{"ev":"step","id":0}, {"ev":"a"}, {"ev":"b"}, {"ev":"c"}, {"ev":"d"}],
+                "vars":[], "unifiers":[],
+                "entries":[{"ev":[0,1]},
+                {"base": 0, "from": 0, "n": 1, "ev": [2,3]},
+                {"base": 1, "from": 0, "n": 2, "ev": [4]}]
+            })
         );
     }
 
@@ -3655,10 +4180,11 @@ mod tests {
         assert_eq!(table.add(a.events(), 0), 0);
         assert_eq!(
             written(&table),
-            json!([
-                {"ev": [{"ev": "step", "id": 0}, {"ev": "solveGoal"}, {"ev": "a"}]},
-                {"base": 0, "from": 0, "n": 2, "ev": [{"ev": "b"}]}
-            ])
+            json!({
+                "events":[{"ev":"step","id":0}, {"ev":"solveGoal"}, {"ev":"a"}, {"ev":"b"}],
+                "vars":[], "unifiers":[],
+                "entries":[{"ev":[0,1,2]}, {"base": 0, "from": 0, "n": 2, "ev": [3]}]
+            })
         );
     }
 

@@ -201,6 +201,13 @@ pub fn run(args: &Args) -> Result<i32, RunError> {
         Subcommand::Variants => run_variants(args),
         Subcommand::Test => run_test(args),
         Subcommand::InputManifest => run_input_manifest(args),
+        Subcommand::AssembleCertificate => {
+            let [plan] = args.in_files.as_slice() else {
+                return Err(RunError::Regular("expected one certificate plan".into()));
+            };
+            crate::assemble::run(plan).map_err(|e| RunError::Regular(e.to_string()))?;
+            Ok(0)
+        }
     }
 }
 
@@ -216,7 +223,7 @@ fn report_algebra_build(args: &Args) {
     use tamarin_term::algebra_backend::{algebra_build, pinned_algebra_revision};
     if args.algebra_backend.uses_maude()
         || args.parse_only
-        || matches!(args.subcommand, Subcommand::InputManifest)
+        || matches!(args.subcommand, Subcommand::InputManifest | Subcommand::AssembleCertificate)
     {
         return;
     }
@@ -1103,11 +1110,7 @@ fn build_prover_session(
                 tamarin_theory::constraint::solver::search::SysRetention::DropAll
             },
             show_saturation_steps: true,
-            cert: args.cert_dir.as_ref().map(|_| {
-                tamarin_theory::constraint::solver::cert::CertSession::with_snapshots(
-                    args.cert_snapshots,
-                )
-            }),
+            cert: None,
         },
     )?)
 }
@@ -1159,23 +1162,22 @@ fn prove_theory(
     let cert_out = args.cert_dir.clone().map(|dir| {
         (
             dir,
-            session.clone(),
+            session.for_certificate_replay(args.cert_snapshots),
             args.algebra_backend.name().to_string(),
             args.cert_force,
         )
     });
     let render = move |l: &tamarin_theory::theory::Lemma, root: ProofNode| {
         let lemma_name = l.name.clone();
-        // The export replays the tree of a complete all-traces proof of a
-        // lemma proved in this run.
+        // HS `getProofStatus` folds the WHOLE tree: a stale stored branch is
+        // `Undetermined`, absorbed by its freshly proved siblings.
+        let status = tamarin_theory::constraint::solver::search::proof_status(&root);
+        // A complete tree proves an all-traces lemma or refutes an
+        // exists-trace lemma by showing that no matching trace exists.
         let cert_written = match &cert_out {
             Some((dir, session, backend, force))
                 if cert_targets.contains(&l.name)
-                    && matches!(
-                        l.trace_quantifier,
-                        tamarin_theory::theory::TraceQuantifier::AllTraces,
-                    )
-                    && tamarin_theory::constraint::solver::search::proof_status(&root)
+                    && status
                         == tamarin_theory::constraint::solver::search::ProofStatus::Complete =>
             {
                 write_certificate(dir, &theory_name, &l.name, backend, *force, session, &root)
@@ -1186,9 +1188,6 @@ fn prove_theory(
             l.trace_quantifier,
             tamarin_theory::theory::TraceQuantifier::ExistsTrace,
         );
-        // HS `getProofStatus` folds the WHOLE tree: a stale stored branch is
-        // `Undetermined`, absorbed by its freshly proved siblings.
-        let status = tamarin_theory::constraint::solver::search::proof_status(&root);
         let proof_steps = count_proof_steps(&root);
         let proof_body = Some(tamarin_theory::pretty_theory::pretty_proof_body(&root));
         // HS `systemsWithMetadata` (Batch.hs) reads every lemma's proof
@@ -1842,7 +1841,7 @@ fn write_certificate(
     // A proof that cannot be replayed costs its own certificate only: the
     // file says why (nothing else has been written to it), and the other
     // lemmas are still exported.
-    match written {
+    let summary = match written {
         Ok(result) => result.map_err(io)?,
         Err(e) => {
             eprintln!("warning: lemma {lemma}: no certificate: {e}");
@@ -1850,11 +1849,27 @@ fn write_certificate(
                 theory, lemma, backend, &e,
             );
             std::io::Write::write_all(&mut w, text.as_bytes()).map_err(io)?;
+            None
         }
-    }
+    };
     std::io::Write::flush(&mut w).map_err(io)?;
     drop(w);
-    std::fs::rename(&part, &path).map_err(io)
+    std::fs::rename(&part, &path).map_err(io)?;
+    // A private hint for the invoking driver. The proof file is already
+    // complete. No summary is needed for readers of published certificates.
+    #[cfg(unix)]
+    if let Some(header) = summary {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.metadata().map_err(io)?;
+        let stamp = [
+            m.dev(), m.ino(), m.size(),
+            (m.mtime() * 1_000_000_000 + m.mtime_nsec()) as u64,
+            (m.ctime() * 1_000_000_000 + m.ctime_nsec()) as u64,
+        ];
+        let receipt = serde_json::json!({"file": path.file_name().and_then(|s| s.to_str()), "stamp": stamp, "header": header});
+        eprintln!("[Certificate] {receipt}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

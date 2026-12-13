@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conformance checks of format-6 certificates (docs/certificate-format.md).
+"""Conformance checks of format-7 certificates (docs/certificate-format.md).
 
   validate.py LEMMA.json ...
 
@@ -7,8 +7,8 @@ The checks use only the files and the specification, not the exporter that
 wrote them; a certificate of any conforming exporter passes them.
 
 Files and tables:
-- the lemma file has `version` 6; its `theoryFile` (next to it) has the
-  header `{"theory", "version": 6}` and records `{"digest", "rules"|"source"}`,
+- the lemma file has `version` 7; its `theoryFile` (next to it) has the
+  header `{"theory", "version": 7}` and records `{"digest", "rules"|"source"}`,
   each digest the SHA-256 of the record's text as written, none twice; the
   lemma's `rules` and every digest of its `sources` (and of a source
   record's `refs`) name a record of the right kind;
@@ -33,7 +33,7 @@ Then, on the resolved certificate (sources numbered as the lemma's
   contradiction kind and a witness that fits it (check_witness);
 - every event that introduces variables lists them in `new`, and no
   variable is used before it is introduced (check_new.py);
-- the fields format 6 does not write are absent (eqSimp substs, applied,
+- the fields format 7 does not write are absent (eqSimp substs, applied,
   locals, removed and dropped details; eqDisj alternatives; split arm and
   substs; evalAtoms valuation); `eqDisj` `from` lists distinct indices;
   a `less` witness, where written, fits its reason; `eqs` `matcher`,
@@ -46,7 +46,7 @@ Then, on the resolved certificate (sources numbered as the lemma's
   their shapes;
 - redundant entries name a case to keep and a renaming; `prunedOther`
   entries are of phase apply and named by a node of their source;
-- chain and premise/action steps list every candidate rule
+- explicit chain and premise/action steps list every candidate rule
   (chain_steps, goal_steps);
 - `reasons`: the unsupported contradictions are exactly the
   `contradiction ...` reasons; `fragment: false` with a proof is `forced`.
@@ -109,14 +109,28 @@ SHAPE_SYMBOL = {'pair': 'pair', 'inverse': 'inv', 'product': 'Mult'}
 FORBIDDEN_CLAUSES = {'dExp', 'dPmult', 'dPmultEmap', 'lastApplication', 'ndc'}
 
 
+CHAIN_FILTERS = ('forbiddenEdge', 'illegalCoerce', 'openChain')
+
+
+def compact_chain(q):
+    return (q is not None and q.get('why') in (*CHAIN_FILTERS, 'deadChain')
+            and 'candidate' not in q and 'witness' not in q)
+
+
 def dropped_candidate_ok(q):
-    """A candidate dropped by a filter of the chain goal (next revision):
-    its step's last goal is a chain, the candidate is the direct edge of
-    that chain or an extension at its conclusion, and the witness fits."""
-    goals = [e for e in q.get('log', []) if e.get('ev') == 'solveGoal']
-    g = goals[-1].get('goal', {}) if goals else {}
-    if g.get('ev') != 'chain':
+    """Check the goal and any optional candidate and witness supplied together."""
+    log = q.get('log', [])
+    if not log or log[-1].get('ev') != 'solveGoal':
+        return 'expected a terminal solveGoal'
+    g = log[-1].get('goal', {})
+    if not isinstance(g, dict) or g.get('ev') != 'chain':
         return 'not a chain goal step'
+    if q['why'] == 'deadChain':
+        if q.get('phase') != 'precompute' or not compact_chain(q):
+            return 'expected a precomputation marker without an individual candidate'
+        return None
+    if compact_chain(q):
+        return None
     cand, w = q.get('candidate'), q.get('witness')
     if not isinstance(cand, dict) or not isinstance(w, dict):
         return 'candidate/witness missing'
@@ -242,7 +256,7 @@ def goal_steps(entries, rules, out, where):
 
 
 def chain_steps(entries, required, out, where):
-    """Coverage of the candidates of each chain step (next revision).
+    """Coverage of explicit candidates at a chain step.
 
     `entries` are (log, entry) pairs: a source's cases and its precompute
     `pruned` entries, or a proof node's cases and `pruned` entries.  A
@@ -251,8 +265,8 @@ def chain_steps(entries, required, out, where):
     event after the `solveGoal` names the candidate the branch took
     (`chainDirect`, or `node` with the destructor), and an entry that ends
     at the `solveGoal` names it by its `candidate` (a filter dropped it).
-    Every step must cover the direct edge and every destructor in
-    `required`.  Returns the number of steps checked."""
+    For compact markers, only the proof checker has the state needed
+    to reconstruct the omitted candidates. Report those steps separately."""
     steps = {}
     for log, q in entries:
         h = 0
@@ -272,6 +286,8 @@ def chain_steps(entries, required, out, where):
                     st.add(('union', nx.get('k'), len(nx.get('args') or [])))
                 else:
                     st.add('event:' + str(ev))
+            elif compact_chain(q):
+                st.add('compact')
             elif q is not None and isinstance(q.get('candidate'), dict):
                 cand = q['candidate']
                 if 'edge' in cand:
@@ -285,6 +301,9 @@ def chain_steps(entries, required, out, where):
     for h, st in steps.items():
         if 'event:unsupported' in st:
             out['chain steps unsupported'] = out.get('chain steps unsupported', 0) + 1
+            continue
+        if 'compact' in st:
+            out['deferred'] = out.get('deferred', 0) + 1
             continue
         have = set(st)
         if '*' in have:
@@ -522,7 +541,7 @@ def formula_ground_ok(e):
         return bad or 'no prems'
     nodes = w.get('nodes')
     if not (isinstance(nodes, list) and len(nodes) == 2) or set(w) & {'first', 'leaf', 'pos', 'terms'}:
-        return 'nodes, or fields format 6 does not write'
+        return 'nodes, or fields format 7 does not write'
     pair = lambda l: sorted(key(canon(x)) for x in l)
     c = w.get('case')
     if c == 'constant':
@@ -891,6 +910,17 @@ def is_subterm(s, t):
     return isinstance(t, dict) and any(is_subterm(s, a) for a in t.get('a') or [])
 
 
+def current_format(head):
+    return (isinstance(head, dict) and type(head.get('version')) is int and head['version'] == 7
+            and type(head.get('revision', 0)) is int and head.get('revision', 0) == 0)
+
+
+def table_ref(values, i):
+    if type(i) is not int or not 0 <= i < len(values):
+        raise ValueError('bad log table reference %r' % i)
+    return values[i]
+
+
 def read_theory_file(path, errs):
     """The records of a theory file, {digest: (kind, value)}, each checked
     against its digest (the SHA-256 of the record's text as written)."""
@@ -898,7 +928,7 @@ def read_theory_file(path, errs):
     prefix = '{"digest":"sha256:'
     with open(path, encoding='utf-8') as f:
         header = json.loads(f.readline())
-        if header.get('version') != 6 or not isinstance(header.get('theory'), str):
+        if not current_format(header) or not isinstance(header.get('theory'), str):
             errs.append('theory file header %r' % header)
         for n, line in enumerate(f, 2):
             line = line.rstrip('\n')
@@ -921,32 +951,78 @@ def read_theory_file(path, errs):
     return recs
 
 
+def unpack_logs(table):
+    """Restore the event fields before reconstructing log slices and substitutions."""
+    variables, families = table['vars'], table['unifiers']
+
+    def variable(x):
+        return (isinstance(x, dict) and set(x) == {'i', 'n', 's'} and type(x['i']) is int
+                and x['i'] >= 0 and isinstance(x['n'], str) and isinstance(x['s'], str))
+
+    if not all(isinstance(t, list) for t in (variables, families, table['events'], table['entries'])) \
+            or not all(map(variable, variables)) or not all(isinstance(us, list) for us in families):
+        raise ValueError('malformed log table')
+
+    def var(x):
+        return x if variable(x) else table_ref(variables, x)
+
+    def event(e):
+        if not isinstance(e, dict) or not isinstance(e.get('ev'), str):
+            raise ValueError('malformed event')
+        e = dict(e)
+        kind = e['ev']
+        if kind in ('rename', 'source'):
+            ns, ps = ('eliminated', 'map') if kind == 'rename' else ('new', 'inst')
+            if ns in e:
+                e[ns] = [var(x) for x in e[ns]]
+            if ps in e:
+                e[ps] = [[var(x), var(y)] for x, y in e[ps]]
+            if kind == 'source' and 'app' in e:
+                e['app'] = [event(sub) for sub in e['app']]
+        if kind == 'eqs':
+            if 'unifiers' in e and not isinstance(e['unifiers'], list):
+                e['unifiers'] = table_ref(families, e['unifiers'])
+            for field, other in [('eqs', 'posed'), ('chosen', 'free')]:
+                if type(e.get(field)) is int and e[field] == 0:
+                    e[field] = e[other]
+                if field in e and not isinstance(e[field], list):
+                    raise ValueError('bad shared field %s' % field)
+        return e
+
+    events = [event(e) for e in table['events']]
+    entries = []
+    for log in table['entries']:
+        if not isinstance(log, dict) or not isinstance(log.get('ev'), list):
+            raise ValueError('malformed log entry')
+        entries.append(dict(log, ev=[table_ref(events, i) for i in log['ev']]))
+    return entries
+
+
 def resolve_logs(logs, errs, where):
     """The events of each log of a log table; a `subst` event gets `s`, its
     domain as bindings without terms (from `add`/`del` since the previous
     one of the log)."""
-    out = []
+    out, raw = [], []
     for k, lg in enumerate(logs):
         if not isinstance(lg, dict) or not isinstance(lg.get('ev'), list) \
                 or not set(lg) <= {'base', 'from', 'n', 'ev'} \
                 or ('base' in lg) != ('from' in lg) or ('base' in lg) != ('n' in lg):
             errs.append('%s log %d: shape' % (where, k))
+            raw.append([])
             out.append([])
             continue
-        seq = []
+        inherited = []
         if 'base' in lg:
             b, frm, n = lg['base'], lg['from'], lg['n']
-            if not (isinstance(b, int) and 0 <= b < k and isinstance(frm, int) and isinstance(n, int)
+            if not (type(b) is int and 0 <= b < k and type(frm) is int and type(n) is int
                     and frm >= 0 and n > 0 and frm + n <= len(out[b])):
                 errs.append('%s log %d: base %r from %r n %r' % (where, k, b, frm, n))
             else:
-                seq = list(out[b][frm:frm + n])
-        dom = set()
-        for e in seq:
-            if e.get('ev') == 'subst':
-                dom = {key(b['v']) for b in e['s']}
-        doms = {key(b['v']): b['v'] for e in seq if e.get('ev') == 'subst' for b in e['s']}
-        for e in lg['ev']:
+                inherited = raw[b][frm:frm + n]
+        # A non-prefix slice replays the original deltas in its own domain.
+        raw.append(inherited + lg['ev'])
+        seq, dom, doms = [], set(), {}
+        for e in raw[k]:
             if isinstance(e, dict) and e.get('ev') == 'subst':
                 if 's' in e or not set(e) <= {'ev', 'add', 'del'}:
                     errs.append('%s log %d: subst event %r' % (where, k, sorted(e)))
@@ -969,8 +1045,8 @@ def decode_app(evs):
     return resolve_logs([{'ev': evs}], errs, 'app')[0]
 
 
-def load6(p, d, errs):
-    """A format-6 lemma file as one structure: logs in place of their
+def load_certificate(p, d, errs):
+    """A format-7 lemma file as one structure: logs in place of their
     numbers, the sources of the theory file (those the lemma refers to,
     numbered as its `sources`, then those they refer to) with their logs,
     and the rules of its rules record."""
@@ -1002,14 +1078,14 @@ def load6(p, d, errs):
                 order.append(r)
         sid = len(srcs)
         where = 'source %s' % dg[:15]
-        logs = resolve_logs(rec['logs'], errs, where)
+        logs = resolve_logs(unpack_logs(rec['logs']), errs, where)
         relink = lambda x: ids.get(rec['refs'][x]) if isinstance(x, int) and 0 <= x < len(rec['refs']) else ('bad', x)
         fix_events(logs, relink, rules, errs, where)
-        cases = [{'id': c, 'log': logs[x['log']]} for c, x in enumerate(rec['cases'])]
+        cases = [{'id': c, 'log': table_ref(logs, x['log'])} for c, x in enumerate(rec['cases'])]
         pruned = []
         for q in rec['pruned']:
             q = dict(q)
-            q['log'] = logs[q['log']]
+            q['log'] = table_ref(logs, q['log'])
             if q.get('phase') == 'precompute':
                 if 'srcId' in q or 'caseId' in q:
                     errs.append('%s: precompute entry with srcId/caseId' % where)
@@ -1018,26 +1094,20 @@ def load6(p, d, errs):
                 q['srcId'] = relink(q['srcId'])
             pruned.append(q)
         srcs.append({'id': sid, 'goal': rec['goal'], 'refined': rec['refined'], 'cases': cases, 'pruned': pruned})
-    logs = resolve_logs(d['logs'], errs, 'lemma')
+    logs = resolve_logs(unpack_logs(d['logs']), errs, 'lemma')
     nsrc = len(d['sources'])
     relink = lambda x: x if isinstance(x, int) and 0 <= x < nsrc else ('bad', x)
     fix_events(logs, relink, rules, errs, 'lemma')
-    used = [False] * len(logs)
 
     def proof(n):
-        if isinstance(n.get('log'), int):
-            used[n['log']] = True
-            n['log'] = logs[n['log']]
+        n['log'] = table_ref(logs, n['log'])
         for q in n.get('pruned', []):
-            if isinstance(q.get('log'), int):
-                used[q['log']] = True
-                q['log'] = logs[q['log']]
+            q['log'] = table_ref(logs, q['log'])
         for c in n.get('cases', []):
             proof(c['proof'])
     proof(d['proof'])
     for q in d['prunedOther']:
-        used[q['log']] = True
-        q['log'] = logs[q['log']]
+        q['log'] = table_ref(logs, q['log'])
     d['sources'] = srcs
     d['rules'] = rules
     return d
@@ -1075,8 +1145,10 @@ def main():
         raw = open(p).read()
         d = json.loads(raw)
         errs = []
-        if d.get('version') != 6:
-            errs.append('version %r' % d.get('version'))
+        if not current_format(d):
+            print(p, 'unsupported version or revision')
+            bad_files += 1
+            continue
         if 'proof' not in d:
             print(p.split('/')[-1], 'no proof (%s)' % d.get('reasons', d.get('error')),
                   '' if not errs else errs)
@@ -1084,7 +1156,12 @@ def main():
             continue
         if '"$src"' in raw or '"$log"' in raw or '"$snap"' in raw or '"$unfit"' in raw:
             errs.append('writer reference left')
-        d = load6(p, d, errs)
+        try:
+            d = load_certificate(p, d, errs)
+        except (ValueError, IndexError, KeyError, TypeError) as exc:
+            print(p, 'invalid certificate:', exc)
+            bad_files += 1
+            continue
         # a proof by induction: the header's restrictions, and each case of
         # the root starts with its `induction` event
         induct = d['proof'].get('method') == 'induction'
@@ -1328,7 +1405,7 @@ def main():
                             errs.append('%s: eqSimp kept %r from %r' % (where, kept, e.get('from')))
                     if set(e) & {'substs', 'applied', 'locals', 'removed'} or \
                             any(set(dr) - {'k', 'why'} for dr in e.get('dropped', [])):
-                        errs.append('%s: eqSimp with fields format 6 does not write' % where)
+                        errs.append('%s: eqSimp with fields format 7 does not write' % where)
                 if ev == 'eqs' and 'matcher' in e:
                     stats['matchers'] += 1
                     if e['matcher'] is None:
@@ -1421,7 +1498,9 @@ def main():
                 bad = edge_clash_bad(q.get('witness'))
                 if bad:
                     errs.append('%s: edgeIndex: %s' % (where, bad))
-            if q.get('why') in ('forbiddenEdge', 'illegalCoerce', 'openChain'):
+            if q.get('why') == 'deadChain' and own is None:
+                errs.append('%s: deadChain outside a source' % where)
+            if q.get('why') in (*CHAIN_FILTERS, 'deadChain'):
                 stats[q['why']] = stats.get(q['why'], 0) + 1
                 bad = dropped_candidate_ok(q)
                 if bad:
@@ -1654,6 +1733,7 @@ def main():
                 cover_nodes(c['proof'], path + '/' + str(c.get('name')))
         cover_nodes(d['proof'], 'proof')
         stats['chain steps'] = nsteps
+        stats['chain coverage deferred to Lean'] = cov.get('deferred', 0)
         if isinstance(rules, dict):
             stats['premise/action steps'] = gsteps
             stats['noRule'] = gcov.get('noRule', 0)

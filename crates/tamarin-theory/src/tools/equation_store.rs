@@ -50,6 +50,13 @@ impl SplitId {
 /// "free" (currently-fixed) part of the equation store.
 pub type LNSubst = Subst<Name, LVar>;
 
+/// Read-only evidence from the store's unification for certificate export.
+#[derive(Default)]
+pub(crate) struct EquationTrace {
+    pub posed: Vec<tamarin_term::rewriting::Equal<LNTerm>>,
+    pub free: Option<LNSubst>,
+}
+
 /// Convenient alias for the fresh-range substitutions stored in
 /// disjunctions.
 pub type LNSubstVFresh = SubstVFresh<Name, LVar>;
@@ -416,6 +423,16 @@ impl EquationStore {
         eqs: &[tamarin_term::rewriting::Equal<LNTerm>],
         trace: Option<&mut Vec<SimpStep>>,
     ) -> Result<Option<SplitId>, AddEqsError> {
+        self.add_eqs_recording(algebra, eqs, trace, None)
+    }
+
+    pub(crate) fn add_eqs_recording(
+        &mut self,
+        algebra: &AlgebraSession,
+        eqs: &[tamarin_term::rewriting::Equal<LNTerm>],
+        trace: Option<&mut Vec<SimpStep>>,
+        mut record: Option<&mut EquationTrace>,
+    ) -> Result<Option<SplitId>, AddEqsError> {
         use tamarin_term::rewriting::Equal;
         use tamarin_term::subst::apply_vterm;
         let eqs: Vec<Equal<LNTerm>> = eqs
@@ -437,19 +454,34 @@ impl EquationStore {
         // the session's tally counts them beside the backend's own answers.
         use tamarin_term::algebra_provenance::SolverAnswer;
         let settle = algebra.backend().may_settle_unification_in_rust();
+        let factor =
+            settle && !tamarin_term::algebra_session::has_kind_sum(&algebra.maude_sig(), &eqs);
+        if let Some(r) = record.as_deref_mut() {
+            r.posed = eqs.clone();
+        }
         let (split, residual_unifiers) = if !settle {
             algebra.record_solver(SolverAnswer::UnifySentOn);
             match algebra.certified_unify_split(&eqs)? {
                 Some(split) => (Some((split.free, split.residual)), Some(split.unifiers)),
                 None => (None, None),
             }
-        } else if tamarin_term::algebra_session::has_kind_sum(&algebra.maude_sig(), &eqs) {
+        } else if !factor {
             // An open natural sum the free unifier cannot sort goes to the
             // backend whole, as the backend's own factoring sends it.
             (Some((tamarin_term::subst::Subst::empty(), eqs)), None)
         } else {
             (tamarin_term::unification::unify_lnterm_factored(eqs), None)
         };
+        if let Some(r) = record {
+            // The log describes the syntactic split. Only when the backend
+            // took the entire request can it differ from the solver's split.
+            r.free = if factor {
+                split.as_ref().map(|(free, _)| free.clone())
+            } else {
+                tamarin_term::unification::unify_lnterm_factored(r.posed.clone())
+                    .map(|(free, _)| free)
+            };
+        }
         let Some((subst, residuals)) = split else {
             // The free part has no unifier (on proved-only: the handle found
             // none).

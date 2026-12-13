@@ -1796,74 +1796,12 @@ impl<'ctx> Reduction<'ctx> {
         is_ac: IsAcConstructor,
         eqs: &[tamarin_term::rewriting::Equal<tamarin_term::lterm::LNTerm>],
     ) -> Result<SystemOutcome, crate::prove::ProveError> {
-        // Certificate export: the equations, as given and as posed to the
-        // unifier (under the substitution of the store).  The outcome is
-        // recorded where the unifiers enter the system (`_inner`); a failure
-        // is recorded by whoever drops the branch.
-        let cert = self.sys.cert_on().then(|| {
+        // A trivial request still marks the point where a source may
+        // have imported a disjunction. Keep it before any later merge.
+        let mut recorded = self.sys.cert_on().then(|| {
             self.sys.cert_sync_disj();
-            let subst = &self.sys.eq_store().subst;
-            let mut eqs_json = Vec::new();
-            let mut posed = Vec::new();
-            let mut posed_eqs = Vec::new();
-            let mut vars = Vec::new();
-            for e in eqs.iter().filter(|e| e.lhs != e.rhs) {
-                eqs_json.push(serde_json::json!([
-                    super::cert::term(&e.lhs),
-                    super::cert::term(&e.rhs)
-                ]));
-                let l = tamarin_term::subst::apply_vterm(subst, e.lhs.clone());
-                let r = tamarin_term::subst::apply_vterm(subst, e.rhs.clone());
-                {
-                    use tamarin_term::lterm::HasFrees;
-                    l.for_each_free(&mut |v| vars.push(*v));
-                    r.for_each_free(&mut |v| vars.push(*v));
-                }
-                posed.push(serde_json::json!([
-                    super::cert::term(&l),
-                    super::cert::term(&r)
-                ]));
-                posed_eqs.push(tamarin_term::rewriting::Equal { lhs: l, rhs: r });
-            }
-            vars.sort();
-            vars.dedup();
-            // The part that the syntactic unifier settles and what it
-            // leaves, as `add_eqs` splits the problem.
-            let (free, residual) = match tamarin_term::unification::unify_lnterm_factored(posed_eqs)
-            {
-                Some((free, residual)) => (
-                    super::cert::subst(&free),
-                    residual
-                        .iter()
-                        .map(|e| {
-                            serde_json::json!([
-                                super::cert::term(&e.lhs),
-                                super::cert::term(&e.rhs)
-                            ])
-                        })
-                        .collect(),
-                ),
-                None => (serde_json::Value::Null, serde_json::Value::Null),
-            };
-            CertEqs {
-                eqs: eqs_json,
-                posed,
-                vars,
-                free,
-                residual,
-            }
+            crate::tools::equation_store::EquationTrace::default()
         });
-        self.solve_term_eqs_ac_inner(strategy, is_ac, eqs, cert)
-    }
-
-    #[track_caller]
-    fn solve_term_eqs_ac_inner(
-        &mut self,
-        strategy: SplitStrategy,
-        is_ac: IsAcConstructor,
-        eqs: &[tamarin_term::rewriting::Equal<tamarin_term::lterm::LNTerm>],
-        cert: Option<CertEqs>,
-    ) -> Result<SystemOutcome, crate::prove::ProveError> {
         // Filter out trivially-equal equations. This compares terms in
         // their canonical representation (AC arguments flattened and
         // sorted), so it drops only an equation whose two sides are the same
@@ -1878,12 +1816,15 @@ impl<'ctx> Reduction<'ctx> {
         let algebra = &self.ctx.algebra;
         // Certificate export: what applying the free unifier does to the
         // disjunctions of the store.
-        let cert_detail = cert.is_some() && self.sys.cert_store_detail();
+        let cert_detail = recorded.is_some() && self.sys.cert_store_detail();
         let mut cert_applied = cert_detail.then(Vec::new);
-        let split = self
-            .sys
-            .eq_store_mut()
-            .add_eqs(algebra, &pending, cert_applied.as_mut())?;
+        let split = self.sys.eq_store_mut().add_eqs_recording(
+            algebra,
+            &pending,
+            cert_applied.as_mut(),
+            recorded.as_mut(),
+        )?;
+        let cert = recorded.map(|trace| CertEqs::new(&pending, trace));
         // Certificate export: the unifiers of what the free part left, in
         // the order of the store (one empty unifier when the free part
         // settles the problem, none when the problem has no unifier).
@@ -1936,7 +1877,6 @@ impl<'ctx> Reduction<'ctx> {
             None => Vec::new(),
         };
 
-        let mut cert_arm_events: Vec<(usize, Vec<serde_json::Value>)> = Vec::new();
         match (split, strategy) {
             (Some(id), SplitStrategy::SplitNow) => {
                 // `disjunctionOfList (performSplit eqs2 splitId)`, then
@@ -1974,12 +1914,13 @@ impl<'ctx> Reduction<'ctx> {
                 let arm_count = arms.len();
                 let (mut live_arms, arm_traces) =
                     simp_split_arms(&self.fresh, arms, cert_detail, do_simp)?;
+                let mut arm_logs = Vec::new();
                 if let Some((c, full, unifiers)) = &cert {
                     let permuted: Vec<usize> = (0..full.len())
                         .filter(|k| !arm_unifier.contains(&Some(*k)))
                         .collect();
                     let base = |k: Option<usize>| {
-                        let mut ev = c.event(unifiers);
+                        let mut ev = c.clone().into_event(unifiers.clone());
                         ev["k"] = serde_json::json!(k);
                         ev["armDisj"] = arm_disj.into();
                         if !permuted.is_empty() {
@@ -2042,18 +1983,26 @@ impl<'ctx> Reduction<'ctx> {
                             cert_prune_copy(&self.sys, events, "unifier");
                         }
                     }
-                    for (arm, store, _) in &mut live_arms {
+                    // Each eqs event lists the entire family of unifiers. Serialize
+                    // one arm at a time so that the full JSON tree is never live
+                    // once per arm. Logs keep the same order as live_arms.
+                    let prefix = self.sys.cert_log().expect("recording split arms");
+                    for (arm, store, _) in &live_arms {
                         let k = arm_unifier.get(*arm).copied().flatten();
                         let mut ev = base(k);
                         ev["chosen"] = cert_chosen(&c.vars, store);
                         if cert_detail {
                             ev["matcher"] = cert_matcher(k.and_then(|k| full.get(k)), store);
                         }
-                        // kept with the arm until its system exists
-                        let mut events = vec![ev];
-                        events.extend(cert_applied.iter().cloned());
-                        events.extend(cert_simp_events(&arm_traces[*arm], nf_checker.as_ref())?);
-                        cert_arm_events.push((*arm, events));
+                        let mut log = prefix.clone();
+                        log.push(ev);
+                        for event in &cert_applied {
+                            log.push(event.clone());
+                        }
+                        for event in cert_simp_events(&arm_traces[*arm], nf_checker.as_ref())? {
+                            log.push(event);
+                        }
+                        arm_logs.push(log);
                     }
                 }
                 if live_arms.is_empty() {
@@ -2074,26 +2023,23 @@ impl<'ctx> Reduction<'ctx> {
                     // needed).
                     self.sys.invalidate_max_var_idx_cache();
                     let (_, store, counter) = live_arms.pop().unwrap();
-                    for ev in cert_arm_events.pop().map(|(_, e)| e).unwrap_or_default() {
-                        self.sys.cert_emit(|| ev);
+                    if let Some(log) = arm_logs.pop() {
+                        self.sys.set_cert_log(Some(log));
                     }
                     self.sys.set_eq_store(std::sync::Arc::new(store));
                     self.fresh = FastFreshState::seeded(counter);
                     Ok(SystemOutcome::Linear)
                 } else {
                     // Each arm is the pre-split system with its own store.
+                    let mut logs = arm_logs.into_iter();
                     Ok(SystemOutcome::Cases(
                         live_arms
                             .into_iter()
-                            .map(|(arm, store, counter)| {
+                            .map(|(_, store, counter)| {
                                 let mut sys = self.sys.clone();
                                 sys.invalidate_max_var_idx_cache();
-                                if let Some(at) =
-                                    cert_arm_events.iter().position(|(a, _)| *a == arm)
-                                {
-                                    for ev in cert_arm_events.swap_remove(at).1 {
-                                        sys.cert_emit(|| ev);
-                                    }
+                                if let Some(log) = logs.next() {
+                                    sys.set_cert_log(Some(log));
                                 }
                                 sys.set_eq_store(std::sync::Arc::new(store));
                                 SystemBranch { sys, counter }
@@ -2115,8 +2061,8 @@ impl<'ctx> Reduction<'ctx> {
                 if store.is_false() {
                     // Certificate export: the problem and how the store
                     // became false, for whoever drops the branch.
-                    if let Some((c, full, unifiers)) = &cert {
-                        let mut ev = c.event(unifiers);
+                    if let Some((c, full, unifiers)) = cert {
+                        let mut ev = c.into_event(unifiers);
                         ev["dead"] = true.into();
                         match split {
                             Some(id) => ev["later"] = id.0.into(),
@@ -2134,9 +2080,10 @@ impl<'ctx> Reduction<'ctx> {
                     self.sys.set_eq_store(std::sync::Arc::new(store));
                     return Ok(SystemOutcome::Contradictory);
                 }
-                if let Some((c, full, unifiers)) = &cert {
-                    let mut ev = c.event(unifiers);
-                    ev["chosen"] = cert_chosen(&c.vars, &store);
+                if let Some((c, full, unifiers)) = cert {
+                    let chosen = cert_chosen(&c.vars, &store);
+                    let mut ev = c.into_event(unifiers);
+                    ev["chosen"] = chosen;
                     match split {
                         // the choice is left to a split of this disjunction
                         Some(id) => {
@@ -3152,27 +3099,31 @@ fn cert_simp_events(
             let item = serde_json::json!({"k": d.k, "why": d.why});
             dropped.push(item);
         }
-        let mut ev = serde_json::json!({
-            "ev": "eqSimp",
-            "id": step.id.0,
-            "rule": step.rule,
-            "factor": step.factor.as_ref().map(super::cert::subst),
-            "dropped": dropped,
-            "from": step.from,
-            "substs": step.substs.iter().map(super::cert::subst_vfresh).collect::<Vec<_>>(),
-            "new": step.new.iter().map(super::cert::var).collect::<Vec<_>>(),
-        });
+        use serde_json::Value;
+        let mut ev = super::cert::object([
+            ("ev", "eqSimp".into()),
+            ("id", step.id.0.into()),
+            ("rule", step.rule.into()),
+            (
+                "factor",
+                step.factor.as_ref().map(super::cert::subst).into(),
+            ),
+            ("dropped", Value::Array(dropped)),
+            ("from", serde_json::json!(step.from)),
+            (
+                "substs",
+                Value::Array(super::cert::disjunction(&step.substs)),
+            ),
+            (
+                "new",
+                Value::Array(step.new.iter().map(super::cert::var).collect()),
+            ),
+        ]);
         if !step.removed {
             let mut kept = step.from.clone();
             kept.sort_unstable();
             kept.dedup();
             ev["kept"] = serde_json::json!(kept);
-        }
-        if step.rule == "singleton" {
-            ev["locals"] = super::cert::var_pairs(step.locals.iter().map(|(l, n)| (l, n)));
-        }
-        if let Some(applied) = &step.applied {
-            ev["applied"] = super::cert::subst(applied);
         }
         if step.removed {
             ev["removed"] = true.into();
@@ -3235,6 +3186,7 @@ fn cert_dead_reason(ev: &mut serde_json::Value, simp: &[serde_json::Value]) {
 }
 
 /// Certificate export: the equations of a unification step.
+#[derive(Clone)]
 struct CertEqs {
     /// As given.
     eqs: Vec<serde_json::Value>,
@@ -3242,24 +3194,49 @@ struct CertEqs {
     posed: Vec<serde_json::Value>,
     /// The variables of `posed`.
     vars: Vec<tamarin_term::lterm::LVar>,
-    /// The unifier of the part of `posed` without AC symbols, and the
-    /// equations it leaves.
+    /// The unifier of the part of `posed` without AC symbols.
     free: serde_json::Value,
-    residual: serde_json::Value,
 }
 
 impl CertEqs {
+    fn new(
+        pending: &[tamarin_term::rewriting::Equal<tamarin_term::lterm::LNTerm>],
+        trace: crate::tools::equation_store::EquationTrace,
+    ) -> Self {
+        use tamarin_term::lterm::HasFrees;
+        let mut vars = Vec::new();
+        for eq in &trace.posed {
+            eq.lhs.for_each_free(&mut |v| vars.push(*v));
+            eq.rhs.for_each_free(&mut |v| vars.push(*v));
+        }
+        vars.sort();
+        vars.dedup();
+        let pair = |e: &tamarin_term::rewriting::Equal<tamarin_term::lterm::LNTerm>| {
+            serde_json::Value::Array(vec![super::cert::term(&e.lhs), super::cert::term(&e.rhs)])
+        };
+        Self {
+            eqs: pending.iter().map(pair).collect(),
+            posed: trace.posed.iter().map(pair).collect(),
+            vars,
+            free: trace
+                .free
+                .as_ref()
+                .map(super::cert::subst)
+                .unwrap_or_default(),
+        }
+    }
+
     /// The `eqs` event of this step with the store's `unifiers`, before
     /// what the choice adds.
-    fn event(&self, unifiers: &serde_json::Value) -> serde_json::Value {
-        serde_json::json!({
-            "ev": "eqs",
-            "eqs": self.eqs,
-            "posed": self.posed,
-            "free": self.free,
-            "residual": self.residual,
-            "unifiers": unifiers,
-        })
+    fn into_event(self, unifiers: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        super::cert::object([
+            ("ev", "eqs".into()),
+            ("eqs", Value::Array(self.eqs)),
+            ("posed", Value::Array(self.posed)),
+            ("free", self.free),
+            ("unifiers", unifiers),
+        ])
     }
 }
 
@@ -4002,14 +3979,20 @@ impl<'ctx> Reduction<'ctx> {
 
     /// Certificate export: a candidate of the goal being solved that a
     /// filter drops before it becomes a case, recorded as a branch of the
-    /// step that the solver dropped: `why` names the filter, `candidate` the
-    /// edge or rule, `witness` what makes the filter hold.
+    /// step that the solver dropped. Lean reconstructs the candidates and
+    /// checks the filters from the goal and the preceding log. Keep the
+    /// candidate and witness for debugging with `--cert-snapshots`.
     fn cert_drop_candidate(
         &self,
         why: &str,
         ground: impl FnOnce() -> (serde_json::Value, serde_json::Value),
     ) {
         self.cert_drop_step(why, || {
+            if matches!(why, "forbiddenEdge" | "illegalCoerce" | "openChain")
+                && !super::cert::snapshots(self.ctx)
+            {
+                return Vec::new();
+            }
             let (candidate, witness) = ground();
             vec![("candidate", candidate), ("witness", witness)]
         });
@@ -4171,6 +4154,9 @@ impl<'ctx> Reduction<'ctx> {
         p: &crate::constraint::constraints::NodePrem,
     ) -> Result<GoalCases, crate::prove::ProveError> {
         self.cert_solve_goal(&Goal::Chain(*c, *p));
+        if let Some(log) = self.sys.cert_log_mut() {
+            log.begin_chain();
+        }
         let c_rule = match self.sys.node_rule_safe(&c.0) {
             Some(r) => r.clone(),
             None => return Ok(GoalCases::Contradictory),
@@ -4571,28 +4557,21 @@ impl<'ctx> Reduction<'ctx> {
         &mut self,
         id: crate::tools::equation_store::SplitId,
     ) -> Result<GoalCases, crate::prove::ProveError> {
-        // Certificate export: the disjunction that is split.
-        let cert_substs: Option<Vec<serde_json::Value>> = self.sys.cert_on().then(|| {
+        // Record each arm's index in the store. The disjunction itself
+        // has already been recorded in the preceding store listing.
+        let record = self.sys.cert_on();
+        let cert_order = if record {
             self.sys.cert_sync_disj();
-            cert_disjunction(self.sys.eq_store(), id)
-                .iter()
-                .map(super::cert::subst_vfresh)
-                .collect()
-        });
-        // The place in the store's order of the substitution of each case.
-        let cert_order = match &cert_substs {
-            Some(_) => {
-                let store = self.sys.eq_store();
-                cert_arm_unifiers(store, id, &cert_disjunction(store, id))
-            }
-            None => Vec::new(),
+            let store = self.sys.eq_store();
+            cert_arm_unifiers(store, id, &cert_disjunction(store, id))
+        } else {
+            Vec::new()
         };
-        let cert_detail = cert_substs.is_some() && self.sys.cert_store_detail();
+        let cert_detail = record && self.sys.cert_store_detail();
         // `perform_split` gives the alternative of each arm a disjunction of
         // its own, under the store's next id
         let arm_disj = self.sys.eq_store().next_split.0;
-        let cert_before = cert_substs
-            .is_some()
+        let cert_before = record
             .then(|| self.sys.eq_store().subst.clone())
             .unwrap_or_default();
         let cert_split =
@@ -4600,9 +4579,7 @@ impl<'ctx> Reduction<'ctx> {
                 let mut ev = serde_json::json!({
                     "ev": "split",
                     "id": id.0,
-                    "substs": cert_substs,
                     "k": cert_order.get(arm).copied().flatten(),
-                    "arm": arm,
                     "armDisj": arm_disj,
                 });
                 match store {
@@ -4654,7 +4631,7 @@ impl<'ctx> Reduction<'ctx> {
                 None => Vec::new(),
             };
             if store.is_false() {
-                if cert_substs.is_some() {
+                if record {
                     let mut ev = cert_split(0, None);
                     if cert_detail {
                         cert_dead_reason(&mut ev, &cert_simp);
@@ -4667,7 +4644,7 @@ impl<'ctx> Reduction<'ctx> {
                 self.mark_contradictory();
                 return Ok(GoalCases::Contradictory);
             }
-            if cert_substs.is_some() {
+            if record {
                 let ev = cert_split(0, Some(&store));
                 self.sys.cert_emit(|| ev);
                 for ev in cert_simp {
@@ -4681,7 +4658,7 @@ impl<'ctx> Reduction<'ctx> {
         // `distinguish` later numbers the siblings.
         let arm_count = cases.len();
         let (live, traces) = simp_split_arms(&self.fresh, cases, cert_detail, simplify_picked)?;
-        if cert_substs.is_some() {
+        if record {
             for arm in (0..arm_count).filter(|arm| !live.iter().any(|(a, _, _)| a == arm)) {
                 let simp = cert_simp_events(&traces[arm], nf_checker.as_ref())?;
                 let mut ev = cert_split(arm, None);
@@ -4695,7 +4672,7 @@ impl<'ctx> Reduction<'ctx> {
         for (arm, store, counter) in live {
             let mut sys = self.sys.clone();
             sys.invalidate_max_var_idx_cache();
-            if cert_substs.is_some() {
+            if record {
                 let ev = cert_split(arm, Some(&store));
                 sys.cert_emit(|| ev);
                 for ev in cert_simp_events(&traces[arm], nf_checker.as_ref())? {
@@ -4795,16 +4772,26 @@ fn cert_node_event(
         (sys.eq_store().next_split.0, v)
     });
     sys.cert_emit(|| {
-        serde_json::json!({
-            "ev": "node",
-            "id": super::cert::var(id),
-            "inst": super::cert::rule(inst),
-            "new": new.iter().map(super::cert::var).collect::<Vec<_>>(),
-            "rule": rule,
-            "variants": has_variants,
-            "variantsId": variants.as_ref().map(|(id, _)| *id),
-            "variantSubsts": variants.as_ref().map(|(_, v)| super::cert::disjunction(v)),
-        })
+        use serde_json::Value;
+        super::cert::object([
+            ("ev", "node".into()),
+            ("id", super::cert::var(id)),
+            ("inst", super::cert::rule(inst)),
+            (
+                "new",
+                Value::Array(new.iter().map(super::cert::var).collect()),
+            ),
+            ("rule", rule),
+            ("variants", has_variants.into()),
+            ("variantsId", variants.as_ref().map(|(id, _)| *id).into()),
+            (
+                "variantSubsts",
+                variants
+                    .as_ref()
+                    .map(|(_, v)| Value::Array(super::cert::disjunction(v)))
+                    .into(),
+            ),
+        ])
     });
 }
 

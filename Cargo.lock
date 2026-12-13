@@ -1441,6 +1441,8 @@ dependencies = [
  "rayon",
  "rustfs-mimalloc",
  "rustfs-mimalloc-sys",
+ "serde",
+ "serde_json",
  "sysinfo",
  "tamarin-accountability",
  "tamarin-parser",
