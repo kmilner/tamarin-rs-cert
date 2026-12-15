@@ -1,5 +1,9 @@
 # tamarin-prover (Rust port)
 
+> [!NOTE]
+> This repository is frozen for the [Zenodo artifact](https://zenodo.org/records/25209091).
+> Ongoing development is in [tamarin-rs #58](https://github.com/kmilner/tamarin-rs/pull/58).
+
 A Rust port of the [Tamarin Prover](https://tamarin-prover.com/), a tool
 for analysing security protocols. It aims to reproduce the Haskell prover's
 output exactly, with faster proof search and lower memory use.
